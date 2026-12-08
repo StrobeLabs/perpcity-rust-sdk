@@ -65,7 +65,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -584,9 +584,6 @@ struct Router {
     write: EndpointPool,
     strategy: Strategy,
     config: TransportConfig,
-    /// Set once any endpoint has answered `eth_getProof` with "method not
-    /// found"; see [`HftTransport::supports_get_proof`].
-    get_proof_unsupported: AtomicBool,
 }
 
 /// Multi-endpoint RPC transport with health-aware routing.
@@ -619,7 +616,6 @@ impl HftTransport {
                 write,
                 strategy: config.strategy,
                 config,
-                get_proof_unsupported: AtomicBool::new(false),
             }),
         })
     }
@@ -648,27 +644,6 @@ impl HftTransport {
         out.extend(r.read.endpoint_urls());
         out.extend(r.write.endpoint_urls());
         out
-    }
-
-    /// Whether `eth_getProof` is still worth asking for over this
-    /// transport: false once any endpoint has answered it with "method not
-    /// found" (JSON-RPC `-32601`), after which proof-backed reads go
-    /// straight to their `eth_getStorageAt` fallback, which every endpoint
-    /// serves.
-    ///
-    /// One latch for the whole endpoint set, shared by every client over
-    /// this transport; a per-endpoint record is #116.
-    pub(crate) fn supports_get_proof(&self) -> bool {
-        !self.router.get_proof_unsupported.load(Ordering::Relaxed)
-    }
-
-    /// Remember that an endpoint answered `eth_getProof` with "method not
-    /// found". Relaxed ordering: the latch is a hint, and a lost race costs
-    /// one more probe.
-    pub(crate) fn note_get_proof_unsupported(&self) {
-        self.router
-            .get_proof_unsupported
-            .store(true, Ordering::Relaxed);
     }
 }
 
@@ -1316,6 +1291,8 @@ impl Service<RequestPacket> for HftTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use alloy::eips::BlockNumberOrTag;
     use alloy::network::Ethereum;
     use alloy::primitives::{Address, Bytes, U256};
@@ -2841,10 +2818,13 @@ mod tests {
 
         let failing = Arc::new(AtomicBool::new(true));
         let slow_reads = Arc::new(AtomicUsize::new(0));
+        // The slow probe must actually arrive before the winner cancels it.
+        let slow_arrived = Arc::new(Notify::new());
+        let release_fast = Arc::clone(&slow_arrived);
         let fast_failing = Arc::clone(&failing);
         let fast = scripted::endpoint(move |_, _| match fast_failing.load(Ordering::SeqCst) {
             true => Answer::Status(503),
-            false => Answer::Result(json!("0x1")),
+            false => Answer::WhenNotified(Arc::clone(&release_fast), json!("0x1")),
         })
         .await;
         let (slow_failing, slow_counter) = (Arc::clone(&failing), Arc::clone(&slow_reads));
@@ -2852,6 +2832,7 @@ mod tests {
             true => Answer::Status(503),
             false => {
                 slow_counter.fetch_add(1, Ordering::SeqCst);
+                slow_arrived.notify_one();
                 Answer::Silence
             }
         })

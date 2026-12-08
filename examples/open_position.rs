@@ -8,7 +8,7 @@
 //! 5. Query market data (pool price, funding, OI)
 //! 6. Open a long taker position
 //! 7. Read the position state
-//! 8. Close the position by reversing the taker delta
+//! 8. Close the position
 //!
 //! # Running
 //!
@@ -24,12 +24,14 @@
 
 use std::env;
 
+use alloy::primitives::utils::{ParseUnits, Unit};
 use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
 
 use perpcity_sdk::{
-    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, AdjustTakerParams, ChainDeployments,
-    ChainReader, HftTransport, OpenTakerParams, PerpClient, TransportConfig, Urgency,
+    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, ChainDeployments, ChainReader,
+    ExactOpenTakerParams, HftTransport, MaxTotalFee, PerpClient, PerpDelta, Price, TransportConfig,
+    Urgency, UsdcAtoms,
 };
 
 /// Load a hex-encoded private key from the environment.
@@ -111,10 +113,9 @@ async fn main() -> perpcity_sdk::Result<()> {
     );
     println!("  Min margin:      {:.2} USDC", config.bounds.min_margin);
     println!(
-        "  Creator fee:     {:.4}%",
-        config.fees.creator_fee.fraction() * 100.0
+        "  Maximum swap fee: {:.4}%",
+        config.fees.max_swap_fee.fraction() * 100.0
     );
-    println!("  LP fee:          {:?}", config.fees.lp_fee);
 
     let funding = client.market().get_funding_rate().await?;
     println!("  Daily funding:   {:.6}%", funding * 100.0);
@@ -127,47 +128,64 @@ async fn main() -> perpcity_sdk::Result<()> {
     println!("\n  Wallet USDC:     {balance:.2}");
 
     // ── 6. Open a long taker position ───────────────────────────────
-    let margin = 10.0; // 10 USDC
-    let perp_size = 1.0; // notional in perp token units (positive = long)
-    println!("\nOpening LONG with {margin} USDC margin, {perp_size} perp size...");
+    // A buy's limit is the most USDC it may cost: here the pool price of
+    // one perp (both tokens have six decimals) plus 5%. The fee bound is
+    // sized for a swap of that volume at the market's rates.
+    let margin = UsdcAtoms::new(10_000_000); // 10 USDC
+    let size = PerpDelta::new(1_000_000); // 1 perp, positive = long
+    // Scaled by 1.05 before the shift and rounded up, so the allowance is
+    // at least one atom however small the price.
+    let scaled = config.pool_price.x96() * U256::from(1_050_000u64);
+    let cost_limit = UsdcAtoms::try_from((scaled + (U256::ONE << 96) - U256::ONE) >> 96)?;
+    let fee = MaxTotalFee::ForVolume(cost_limit);
+    println!("\nOpening LONG of {size} with {margin} margin...");
 
-    let params = OpenTakerParams {
+    let params = ExactOpenTakerParams {
         margin,
-        perp_delta: perp_size,
-        amt1_limit: 0, // no slippage limit for this example
+        perp_delta: size,
+        amt1_limit: cost_limit,
     };
 
-    let position_id = client.open_taker(&params, Urgency::Normal).await?.pos_id;
-    println!("Position opened! NFT ID: {position_id}");
+    let position_id = client
+        .open_taker(client.address(), &params, fee, Urgency::Normal)
+        .await?
+        .pos_id;
+    println!("Position opened! id: {position_id}");
 
     // ── 7. Read position state ──────────────────────────────────────
-    // The row's two legs and its margin are exact atoms, printed as decimals.
-    // Price-impact / live PnL details deferred to the quoting stage — see
-    // issue #56.
-    let pos = client.market().get_position(position_id).await?;
-    println!("\n=== Position {position_id} ===");
-    println!("  Margin (USDC):  {}", pos.margin);
-    println!("  Perp leg:       {}", pos.perp);
-    println!("  USD leg:        {}", pos.usd);
+    let state = client.market().state_at_head().await?;
+    if let Some(preview) = state.preview_position(position_id).await? {
+        println!("\n=== Position {position_id} ===");
+        println!(
+            "  Mark (USDC):           {}",
+            Price::from_x96(preview.markPrice)
+        );
+        println!(
+            "  Settled margin (USDC): {}",
+            ParseUnits::from(preview.settledMargin).format_units(Unit::MWEI)
+        );
+        println!(
+            "  Equity (USDC):         {}",
+            ParseUnits::from(preview.equity).format_units(Unit::MWEI)
+        );
+        println!(
+            "  Unrealized PnL (USDC): {}",
+            ParseUnits::from(preview.unrealizedPnl).format_units(Unit::MWEI)
+        );
+        println!("  Liquidatable:          {}", preview.liquidatable);
+    }
 
-    // ── 8. Close position (reverse the taker delta) ─────────────────
-    println!("\nClosing position by reversing the taker delta...");
+    // ── 8. Close position ───────────────────────────────────────────
+    // Its perp amount is read and reversed to the atom.
+    println!("\nClosing position...");
     // Refresh gas before sending another tx (in production, use a block subscription)
     client.chain().refresh_gas().await?;
 
-    let close_result = client
-        .adjust_taker(
-            &AdjustTakerParams {
-                pos_id: position_id,
-                margin_delta: 0.0,
-                perp_delta: -perp_size,
-                amt1_limit: u128::MAX,
-            },
-            Urgency::Normal,
-        )
+    let closed = client
+        .close_taker(position_id, None, fee, Urgency::Normal)
         .await?;
 
-    println!("Position closed! tx: {}", close_result.tx_hash);
+    println!("Position closed! tx: {}", closed.tx_hash);
 
     println!("\nDone.");
     Ok(())

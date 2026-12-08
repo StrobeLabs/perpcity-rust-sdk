@@ -31,11 +31,11 @@ use perpcity_sdk::contracts::v1::{
     IPricing, OpenTakerParams, Perp, PerpFactory, PricePair, WithdrawalController,
 };
 
-use perpcity_sdk::events::receipt::{minted_position_id, parse_v1_receipt};
+use perpcity_sdk::events::receipt::{V1Emitters, opened_position_id, parse_v1_receipt};
 
 use v1_fork::{
     BLOCK_INTERVAL, FACTORY, FEES, FUNDING, HOOK, MARGIN_RATIOS, PERP_IMPLEMENTATION, PRICE_IMPACT,
-    PRICING, SepoliaFork, V1Fork, V1Market,
+    PRICING, SepoliaFork, USDC, V1Fork, V1Market,
 };
 
 /// The ERC-1967 implementation slot, `proxiableUUID()` of a UUPS
@@ -143,9 +143,12 @@ async fn v1_bindings_decode_a_w11_market() {
 
 /// Each trade receipt against the chain: an open's id is `nextPosId()` the
 /// block before it and the id the step recorded, each logged margin is the
-/// raw `positions(id).margin` at the receipt's block, and the close burns.
+/// raw `positions(id).margin` at the receipt's block, and the close zeroes
+/// the owner.
 async fn check_trade_receipts(w: &V1Fork, market: &V1Market) {
     let raw = Perp::new(market.perp, &w.provider);
+    // The fixture reads the controller at creation and never rotates it.
+    let emitters = V1Emitters::new(market.perp, USDC, Some(market.controller));
     for step in &w.steps {
         let receipt = &step.receipt;
         let block = receipt.block_number.unwrap();
@@ -161,19 +164,19 @@ async fn check_trade_receipts(w: &V1Fork, market: &V1Market) {
                 };
                 assert_eq!(next, recorded, "{}: nextPosId before the open", step.label);
                 assert_eq!(
-                    minted_position_id(receipt, market.perp, None).unwrap(),
+                    opened_position_id(receipt, market.perp, None).unwrap(),
                     next,
-                    "{}: minted id",
+                    "{}: opened id",
                     step.label
                 );
                 if step.label == "open-maker" {
                     let trade =
-                        parse_v1_receipt::<Perp::MakerOpened>(receipt, market.perp, None).unwrap();
+                        parse_v1_receipt::<Perp::MakerOpened>(receipt, emitters, None).unwrap();
                     assert_eq!(trade.pos_id, next);
                     assert!(trade.margin.is_none());
                 } else {
                     let trade =
-                        parse_v1_receipt::<Perp::TakerOpened>(receipt, market.perp, None).unwrap();
+                        parse_v1_receipt::<Perp::TakerOpened>(receipt, emitters, None).unwrap();
                     assert_eq!(trade.pos_id, next);
                     assert_eq!(
                         trade.margin.unwrap().atoms(),
@@ -186,22 +189,19 @@ async fn check_trade_receipts(w: &V1Fork, market: &V1Market) {
                 );
             }
             "close-taker" => {
-                let trade = parse_v1_receipt::<Perp::TakerClosed>(
-                    receipt,
-                    market.perp,
-                    Some(market.taker_id),
-                )
-                .unwrap();
+                let trade =
+                    parse_v1_receipt::<Perp::TakerClosed>(receipt, emitters, Some(market.taker_id))
+                        .unwrap();
                 assert_eq!(trade.pos_id, market.taker_id);
                 assert_eq!(trade.margin.unwrap().atoms(), 0);
-                let burn = parse_v1_receipt::<Perp::PositionOwnerUpdated>(
+                let close = parse_v1_receipt::<Perp::PositionOwnerUpdated>(
                     receipt,
-                    market.perp,
+                    emitters,
                     Some(market.taker_id),
                 )
                 .unwrap();
                 assert_eq!(
-                    (burn.event.oldOwner, burn.event.newOwner),
+                    (close.event.oldOwner, close.event.newOwner),
                     (w.me, Address::ZERO)
                 );
                 assert_eq!(
@@ -221,12 +221,12 @@ async fn check_trade_receipts(w: &V1Fork, market: &V1Market) {
                         .margin,
                     0
                 );
-                assert!(minted_position_id(receipt, market.perp, None).is_err());
+                assert!(opened_position_id(receipt, market.perp, None).is_err());
             }
             "reduce-maker" => {
                 let trade = parse_v1_receipt::<Perp::MakerAdjusted>(
                     receipt,
-                    market.perp,
+                    emitters,
                     Some(market.maker_id),
                 )
                 .unwrap();

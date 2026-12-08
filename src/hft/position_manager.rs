@@ -69,7 +69,7 @@ pub struct TriggerAction {
 pub struct ManagedPosition {
     /// Perp market identifier.
     pub perp_id: [u8; 32],
-    /// Position NFT ID.
+    /// Position id.
     pub position_id: u64,
     /// `true` = long, `false` = short.
     pub is_long: bool,

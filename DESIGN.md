@@ -49,13 +49,11 @@ failure that could mean "sent" is reported as a hash to look up, never as
 **The chain is the deployed one.** Bindings match deployed bytecode, not
 the contracts repository's head. When they disagree the chain wins and the
 fix goes in the binding, locked by an ABI test with the on-chain evidence
-beside it. Two builds are deployed, and a market's build is a fact read
-once from its pool key; where the two differ the client chooses by it.
-Events from the first audited deployment onward stay decodable for as long
-as the crate exists, because a market's history is a fold over them and
-anyone with the crate should be able to take it. The beta builds before it
-are development history: served while they are live, deleted at the
-cutover, and kept as tapes recorded before it.
+beside it. The bindings describe `v1.0.0`, the first audited deployment.
+The configured guard records the proxy the factory registered for each pool. Its
+events stay decodable for as long as the crate exists, because a market's
+history is a fold over them and anyone with the crate should be able to
+take it. A market without a matching registration is refused.
 
 **A read has a block.** A value from the chain is a fact about one block,
 and two values that must agree must come from the same one. The crate
@@ -75,12 +73,24 @@ that can be one request is one request.
 ## The mental model
 
 **A market is one contract.** A `Perp` is a market: its own Uniswap V4
-pool (token 0 the perp, token 1 the collateral, USDC), its own positions
-numbered as NFTs, its own funding, fees and solvency, and six modules
-governance can swap: the beacon it takes its index from, and the fees,
-funding, margin-ratio, price-impact and pricing rules it delegates to.
-There is no market id. The contract's address is the market, and every
-event names its market by the address that emitted it.
+pool (token 0 the perp, token 1 the collateral, USDC), its own numbered
+positions, its own funding, fees and solvency, and six modules governance
+can swap: the beacon it takes its index from, and the fees, funding,
+margin-ratio, price-impact and pricing rules it delegates to. There is no
+market id. The contract's address is the market, and every event names
+its market by the address that emitted it.
+
+**A position has one owner, and it is not a token.** A position is
+recorded for a holder at its open, keeps its id for life, and changes
+owner only when a backstop takes it over; nothing transfers it. Custody
+over time is one fold of the owner updates.
+
+**A payout is a claim, not a transfer.** What a market owes a
+withdrawal, a close or a liquidation is first cut by any bad debt, then
+routed: sent at once, or escrowed in the market's withdrawal controller
+as a claim anyone can release after its challenge window. The market
+says the gross and the cut, the controller says the route, and the crate
+reads the three together.
 
 **Three prices, one relation.** The pool price is the AMM's spot, the
 price a trade moves. The index is the beacon's print. The contract
@@ -98,7 +108,7 @@ swapping against the pool. A maker holds collateral as concentrated
 liquidity in a band, a tick range with liquidity standing in it, and
 earns the pool's LP fees, utilization fees and funding on the side its
 capacity backs. Capacity is what a band can back: the perp its liquidity
-spans above the pool price backs longs, below it backs shorts, fixed at
+spans below the pool price backs longs, above it backs shorts, fixed at
 the moment the liquidity was placed. Open interest draws on capacity;
 headroom is what is left; utilization is the ratio the fees module prices
 from.
@@ -144,10 +154,7 @@ is the handle's, not the call's.
 **Two tenses of events, one vocabulary.** The feed streams the present
 over a WebSocket; the tape replays the past from log scans. Both produce
 the same decoded `MarketEvent`, so anything that folds events, ownership,
-economics, a series, works on either tense unchanged. The crate's own
-fold of that kind is the replay: a market's state rebuilt from its events
-into the same types the pinned reads return, so what the chain said and
-what the chain holds are compared with `==`.
+economics, a series, works on either tense unchanged.
 
 **Two unit systems, one boundary.** The chain speaks in counts of atoms
 and in fixed-point encodings; humans speak in USDC, perp tokens, prices
@@ -163,15 +170,17 @@ then poll for the receipt. Each stage has its own failure variants, and
 the nonce manager's job is to make the account's next nonce a fact the
 pipeline owns rather than a race with the node.
 
-**Eras.** Two deployed builds are live, `58b42b7` and
-`v0.2.2-upgradeable`, and a market is one of them for life; the contracts
-repository's main branch is the next, and the first the crate promises to
-keep decodable. Calls target only what is deployed, by the market's era
-where the builds differ. The cutover to the audited build replaces both
-live eras wholesale: their bindings, their event shapes and the
-compensation they needed are deleted, not gated, and their markets'
-histories live on as recorded tapes, readable by the release that
-recorded them.
+**One build.** `v1.0.0` is the build this design describes and the only
+one served. On the first use of a market, the reader checks that its pool key
+names the configured guard and that the guard maps that pool id to the
+market address. The factory writes the registration once. The proxy owner
+can still upgrade its code until upgrades are abdicated.
+`StateAt::implementation` reads the implementation serving a given block.
+Before raising an allowance the SDK checks this address at the head's
+hash against the configured implementation. An existing allowance applies
+to the proxy across upgrades, and `createPerp` is permissionless, so a
+registered market is not a trusted one: `ensure_approval` raises the
+allowance to the amount the caller names, never past it.
 
 ## The type system
 
@@ -180,31 +189,32 @@ that carries it, the invariant it holds, and the node that owns it.
 
 | Concept | Type | Invariant | Home |
 |---|---|---|---|
-| A chain | [`ChainReader`](src/client/chain.rs#L127) | one transport, one deployment set, shared caches | [`client`](src/client/DESIGN.md) |
-| A market, now | [`MarketReader`](src/client/market.rs#L28) | one `Perp` over a `ChainReader`; every read is current | [`client`](src/client/DESIGN.md) |
-| A market, at a block | [`StateAt`](src/client/state.rs#L76) | the handle is the block; every read pinned to its hash | [`client`](src/client/DESIGN.md) |
-| A market with a signer | [`PerpClient`](src/client/mod.rs#L234) | a `MarketReader` plus the send pipeline | [`client`](src/client/DESIGN.md) |
-| A send | [`TxBuilder`](src/client/transactions.rs#L50) | one transaction, one nonce, one outcome | [`client`](src/client/DESIGN.md) |
+| A chain | [`ChainReader`](src/client/chain.rs#L116) | one transport, one deployment set, shared caches | [`client`](src/client/DESIGN.md) |
+| A market, now | [`MarketReader`](src/client/market.rs#L34) | one `Perp` over a `ChainReader`; every read is current | [`client`](src/client/DESIGN.md) |
+| A market, at a block | [`StateAt`](src/client/state.rs#L82) | the handle is the block; every read pinned to its hash | [`client`](src/client/DESIGN.md) |
+| A market with a signer | [`PerpClient`](src/client/mod.rs#L198) | a `MarketReader` plus the send pipeline | [`client`](src/client/DESIGN.md) |
+| A send | [`TxBuilder`](src/client/transactions.rs#L43) | one transaction, one nonce, one outcome | [`client`](src/client/DESIGN.md) |
+| A position valuation | [`v1::PositionPreview`](src/contracts/v1.rs#L28) | `previewPosition` reports the contract's accrued balances and risk flags at the pinned block | [client/state/preview](src/client/state/preview/DESIGN.md) |
 | A tick interval | [`TickRange`](src/math/range.rs#L25) | `lower < upper`, both in the V4 domain, checked at construction | [`math::range`](src/math/range.rs#L1) |
-| A maker's geometry | [`MakerBand`](src/math/range.rs#L140) | a `TickRange` with liquidity | [`math::range`](src/math/range.rs#L1) |
-| The mark's inputs | [`Mark`](src/math/pricing.rs#L128) | pool price, index and EMAs from one block, advanced to it | [`math::pricing`](src/math/pricing.rs#L1) |
-| A price pair | [`PricePair`](src/math/pricing.rs#L54) | the contract's `uint128` pair, spot or EMA | [`math::pricing`](src/math/pricing.rs#L1) |
-| Capacity and its draw | [`MarketCapacity`](src/math/capacity.rs#L68) | capacity and open interest from one block | [`math::capacity`](src/math/capacity.rs#L1) |
+| A maker's geometry | [`MakerBand`](src/math/range.rs#L136) | a `TickRange` with liquidity | [`math::range`](src/math/range.rs#L1) |
+| The mark's inputs | [`Mark`](src/math/pricing.rs#L112) | pool price, index and EMAs from one block, advanced to it | [`math::pricing`](src/math/pricing.rs#L1) |
+| A price pair | [`PricePair`](src/math/pricing.rs#L38) | the contract's `uint128` pair, spot or EMA | [`math::pricing`](src/math/pricing.rs#L1) |
+| Capacity and its draw | [`MarketCapacity`](src/math/capacity.rs#L64) | capacity and open interest from one block | [`math::capacity`](src/math/capacity.rs#L1) |
 | The pool at a block | [`PoolSnapshot`](src/math/swap.rs#L71) | price, liquidity and a tick map that reconciles with it | [`math::swap`](src/math/swap.rs#L1) |
-| A settle previewed | [`MakerEquityBreakdown`](src/math/maker_equity.rs#L261) | exact atoms, the contract's arithmetic | [`math::maker_equity`](src/math/maker_equity.rs#L1) |
-| A taker's health | [`TakerHealth`](src/math/taker.rs#L73) | the deployed liquidation test in exact atoms, and the mark it turns at | [`math::taker`](src/math/taker.rs#L1) |
-| A block | [`BlockContext`](src/math/mod.rs#L55) | number, hash, timestamp of one header | [`math`](src/math/DESIGN.md) |
-| An event | [`MarketEvent`](src/events.rs#L203) | the market's vocabulary, human units, either tense | [`events`](src/events/DESIGN.md) |
-| An event in chain order | [`TapeEvent`](src/history/tape/mod.rs#L73), [`ChainPoint`](src/history/tape/mod.rs#L64) | block and log index | [history/tape](src/history/tape/DESIGN.md) |
-| A market's record | [`Tape`](src/history/tape/mod.rs#L193), [`TapeSlice`](src/history/tape/mod.rs#L328) | rows in strict chain order, checked once; a run of it is a tape by type | [history/tape](src/history/tape/DESIGN.md) |
-| Custody over time | [`OwnershipLog`](src/history/tape/custody.rs#L102) | a fold of transfers; owner at a chain point | [history/tape](src/history/tape/DESIGN.md) |
+| A block | [`BlockContext`](src/math/mod.rs#L48) | number, hash, timestamp of one header | [`math`](src/math/DESIGN.md) |
+| An event | [`MarketEvent`](src/events.rs#L117) | the market's vocabulary, human units, either tense | [`events`](src/events/DESIGN.md) |
+| An event in chain order | [`TapeEvent`](src/history/tape/mod.rs#L124), [`ChainPoint`](src/history/tape/mod.rs#L69) | block and log index | [history/tape](src/history/tape/DESIGN.md) |
+| A market's record | [`Tape`](src/history/tape/mod.rs#L421), [`TapeSlice`](src/history/tape/mod.rs#L556) | rows in strict chain order, checked once; a run of it is a tape by type | [history/tape](src/history/tape/DESIGN.md) |
+| Custody over time | [`OwnershipLog`](src/history/tape/custody.rs#L103) | a fold of the owner updates; owner at a chain point | [history/tape](src/history/tape/DESIGN.md) |
+| A market rebuilt from its record | [`MarketReplay`](src/history/replay/mod.rs#L44) | what the events determine; the caller reconciles its stored rows and position checkpoints with pinned reads at the same block | [history/replay](src/history/replay/DESIGN.md) |
+| A `v1.0.0` event | [`V1Event`](src/events/v1.rs#L123) | every event of the market's and its controller's ABIs | [events/v1](src/events/v1/DESIGN.md) |
+| A payout | [`V1Payout`](src/events/receipt/payout.rs#L54) | gross claim, bad-debt haircut, and the route it left by | [events/receipt](src/events/receipt/DESIGN.md) |
 | A computation over the tape | [`Fold`](src/history/fold/mod.rs#L34) | the fold of a concatenation is the combination of the folds | [history/fold](src/history/fold/DESIGN.md) |
 | A value over time | [`Series`](src/history/fold/series.rs#L188), [`Arrivals`](src/history/fold/series.rs#L456) | chain order; appends across segments; trimmed to a retention | [history/fold](src/history/fold/DESIGN.md) |
-| A market rebuilt from its events | [`Replay`](src/history/replay/mod.rs#L162) | the reads' types, folded from the tape; equal to the reads at a block | [history/replay](src/history/replay/DESIGN.md) |
 | A print | [`IndexPrint`](src/history/beacon.rs#L20) | the index at a chain point and time | [`history`](src/history/DESIGN.md) |
 | A cross-chain transfer | [`Burn`](src/cctp.rs#L203), [`Attested`](src/cctp.rs#L261) | USDC burned on one chain, minted once on another | [`cctp`](src/cctp/DESIGN.md) |
-| A failure | [`PerpCityError`](src/errors/mod.rs#L46) | typed, with a stated transience | [`errors`](src/errors/DESIGN.md) |
-| A transport | [`HftTransport`](src/transport/provider.rs#L599) | many endpoints, one provider, reads and writes classified | [`transport`](src/transport/DESIGN.md) |
+| A failure | [`PerpCityError`](src/errors/mod.rs#L48) | typed, with a stated transience | [`errors`](src/errors/DESIGN.md) |
+| A transport | [`HftTransport`](src/transport/provider.rs#L596) | many endpoints, one provider, reads and writes classified | [`transport`](src/transport/DESIGN.md) |
 | The send path | [`TxPipeline`](src/hft/pipeline.rs#L125), [`NonceManager`](src/hft/nonce.rs#L42) | zero RPC to prepare; the next nonce is owned | [`hft`](src/hft/DESIGN.md) |
 | The chain's shapes | [`contracts`](src/contracts/DESIGN.md), `storage` | bindings match deployed bytecode; slots match the deployed layout | [`contracts`](src/contracts/DESIGN.md) |
 | The unit boundary | `convert` | a human unit becomes a wire unit once, at the edge | [`client`](src/client/DESIGN.md) |
@@ -400,7 +410,7 @@ exist, and it is the one edge that leaves the repository.
   fills and the ports it feeds, `hft` for the send path, `errors` for
   classification. The tense split lives here.
 - **`math`**: pure ports of contract math over pre-fetched inputs. Provides
-  the geometry, pricing, capacity, swap and settle types the client fills
+  the geometry, pricing, capacity and swap types the client fills
   and strategies compute with. Consumes nothing from the chain: no
   provider ever appears in `math`.
 - **`events`**: the vocabulary. Provides `MarketEvent` and the decoder.
@@ -408,8 +418,8 @@ exist, and it is the one edge that leaves the repository.
   everything above that folds events.
 - **`feeds`** and **`history`**: the two tenses of events. `feeds` provides
   the live streams; `history` provides scans, prints, transfers and
-  recordings, and three nodes below it: the tape, the fold algebra, and
-  the replay. Both consume `events`.
+  recordings, and two nodes below it: the tape and the fold algebra.
+  Both consume `events`.
 - **`hft`**: the execution machinery. Provides the pipeline, nonce and gas
   caches, the state cache the now-reads serve from. Consumed by `client`.
 - **`transport`**: endpoints, health and routing. Provides `HftTransport`.
@@ -468,9 +478,14 @@ these are the ones every node uses.
 - **Feed, tape**: the two tenses of events. A **print** is a beacon
   update; a **chain point** is a block and log index.
 - **Transient**: a failure a retry can fix. The variant says.
-- **Era**: a contract build and the event shapes it emits; a market's era
-  is the build it was created on. The audited builds stay decodable for
-  the crate's life; the beta builds before them only while live.
+- **Build**: a contract release and the event shapes it emits. One is
+  served, `v1.0.0`, and a market is of it by its pool's hook.
+- **Holder, owner**: the address a position is recorded for. The
+  **holder** is named at the open; the **owner** is who it is recorded for
+  now.
+- **Payout, claim**: a **payout** is what the market owes out of one
+  action, before and after its **haircut**; a **claim** is a payout
+  escrowed in a withdrawal controller until it is **released**.
 
 ## Accepted structure
 
@@ -503,10 +518,10 @@ Two of these are about the graph rather than any component.
   fills a caller's vector appears to consume what it produces. One pair
   shows it today, `hft::TriggerAction` and `hft::PositionManager`, and the
   node names it; the fix is in the edge rule, not in the node.
-- The maker-equity port, the deployed-era event shapes and the storage
-  slot reads exist to compensate for the deployed contracts. The next era
-  exposes settle previews and richer events, and the cutover deletes
-  them wholesale.
+- **The replay rebuilds less than the market stores.** LP fee growth
+  after a swap, the funding ledger and the fee fund move with no event
+  that states them; their ports are owed in
+  [history/replay](src/history/replay/DESIGN.md).
 - `hft::position_manager` and `hft::state_cache` are shaped for one bot on
   one market. They are older than the handle split and have not been
   re-examined against it.

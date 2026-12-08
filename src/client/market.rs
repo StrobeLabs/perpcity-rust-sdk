@@ -1,18 +1,24 @@
 //! One market's reads over a [`ChainReader`], [`MarketReader`].
 
 use alloy::contract::Error as CallError;
-use alloy::primitives::{Address, Bytes, U256};
-use alloy::sol_types::SolCall;
+use alloy::eips::BlockId;
+use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::providers::Provider;
+use alloy::rpc::types::{Filter, TransactionReceipt};
+use alloy::sol_types::{SolCall, SolEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::{Perp, PerpV022, v1};
+use crate::contracts::v1;
 use crate::convert::unpack_balance_delta;
 use crate::errors::{ContractError, PerpCityError, Result, ValidationError};
+use crate::events::decode_raw;
+use crate::events::receipt::{V1Emitters, has_market_transfer};
 use crate::hft::gas::GasLimits;
+use crate::history::scan::single_block_log_error;
 use crate::transport::fault::is_execution_error;
 
 use super::chain::ChainReader;
-use super::queries::Era;
+use super::state::pinned_read_error;
 
 /// One market's reads: the `Perp` contract and the chain reader it lives
 /// on.
@@ -80,33 +86,31 @@ impl MarketReader {
 
     // ── Liquidation probes ───────────────────────────────────────────
 
-    /// Check whether a maker `pos_id` is liquidatable right now, via
-    /// `eth_call` from `from` — the batch/scanner probe for makers.
+    /// Dry-run a full maker liquidation via `eth_call` from `from`.
+    /// [`StateAt::preview_positions`](super::StateAt::preview_positions)
+    /// supplies eligibility and role for a sweep.
     ///
-    /// `Ok(())` means the liquidation would succeed. A typed revert says
-    /// why not — triage it with
+    /// `Ok(())` means the liquidation would succeed. A position with no
+    /// liquidity at this id — closed, never opened, or a taker's — is
+    /// [`ContractError::PositionNotFound`] from the size read, before the
+    /// simulation (route a taker's id to the taker twin). A typed revert
+    /// says why not — triage it with
     /// [`TransactionError::is_revert`](crate::errors::TransactionError::is_revert):
-    /// `Perp::NotLiquidatable` is a healthy position, `Perp::NonMakerPosition`
-    /// the wrong role (route it to the taker twin). If the cap can explain
+    /// `Perp::NotLiquidatable` is a healthy position. If the cap can explain
     /// the failure, the probe checks the call again without the cap. A pass
     /// returns [`GasLimitTooLow`](crate::errors::TransactionError::GasLimitTooLow).
     /// Otherwise the uncapped failure is returned. A node that fails to give
     /// a simulation result returns transient
     /// [`GasUnavailable`](crate::errors::TransactionError::GasUnavailable).
     ///
-    /// `from` is what the contract sees as `msg.sender`, and it matters: on
-    /// build `58b42b7` a liquidation whose margin was consumed by bad debt
-    /// charges the sender the shortfall, so a probe from an unfunded
-    /// address reverts `TransferFromFailed` where the funded, approved
-    /// sender's transaction would succeed. Probe from the address that will
-    /// send. The simulation is capped at [`GasLimits::LIQUIDATE`], exactly
-    /// like the send. Both probe calls use pending state.
+    /// `from` is what the contract sees as `msg.sender`: probe from the
+    /// address that will send. The simulation is capped at
+    /// [`GasLimits::LIQUIDATE`], exactly like the send. Both probe calls
+    /// use pending state.
     ///
-    /// The call is the market's era's: the 2-arg whole-position form on
-    /// `58b42b7`, the 3-arg form with the position's whole size on `v0.2.2`
-    /// and `v1.0.0`, which costs one `makerDetails` read of the build's own
-    /// row first. A size read without an execution answer is transient.
-    /// A position whose liquidity is already zero is
+    /// The call uses the size returned by `makerDetails`. A position that
+    /// grows before simulation can be partially liquidated by that amount. A size read without an execution answer
+    /// is transient. A position whose liquidity is already zero is
     /// [`ContractError::PositionNotFound`].
     pub async fn simulate_liquidate_maker(
         &self,
@@ -118,13 +122,13 @@ impl MarketReader {
             .await
     }
 
-    /// Check whether a taker `pos_id` is liquidatable right now, via
-    /// `eth_call` from `from` — the batch/scanner probe for takers.
+    /// Dry-run a full taker liquidation via `eth_call` from `from`.
     ///
     /// Identical semantics to [`Self::simulate_liquidate_maker`], including
-    /// what `from` means and the era's call shape (the size read here is
-    /// `positions`), except the "wrong role" revert is
-    /// `Perp::NonTakerPosition`.
+    /// what `from` means, except the size read here is the perp amount in
+    /// `positions`. A closed id is the `PositionNotFound`; a maker's id
+    /// usually holds perp too, passes the size read, and reverts
+    /// `Perp::NonTakerPosition` (route it to the maker twin).
     pub async fn simulate_liquidate_taker(
         &self,
         from: Address,
@@ -155,65 +159,41 @@ impl MarketReader {
         Ok(())
     }
 
-    /// The build this market runs: its pool key's hook against the chain's
-    /// deployments ([`ChainDeployments::era_of`](super::ChainDeployments::era_of)).
-    /// Read once per market and cached with the pool key.
-    ///
-    /// # Errors
-    ///
-    /// [`ContractError::UnknownBuild`] for a hook the chain's deployments
-    /// do not name; the transport error from either read.
-    pub async fn era(&self) -> Result<Era> {
-        Ok(self.immutables().await.map_err(market_read_error)?.era)
-    }
-
-    /// Whether this market runs `v0.2.2-upgradeable`, the build the SDK's
-    /// health and equity math ports: [`Self::era`] is
-    /// [`Era::Upgradeable`]. False for build `58b42b7` and for `v1.0.0`.
-    pub async fn is_upgradeable(&self) -> Result<bool> {
-        Ok(self.era().await? == Era::Upgradeable)
-    }
-
     /// The perp the chain's `v1.0.0` guard hook stores for this market's
-    /// pool id, read now: [`Self::perp`] for a market the hook registered,
+    /// pool id: [`Self::perp`] for a market the hook registered,
     /// `Address::ZERO` for a pool it holds no perp for. Any other address
     /// is the market the pool belongs to; this contract only names it.
     ///
     /// # Errors
     ///
-    /// [`ContractError::UnsupportedEra`] for an earlier build, whose pools
-    /// carry no `v1.0.0` hook, and [`ContractError::UnknownBuild`] for an
-    /// unknown one, before the hook is read; the error from either read,
+    /// [`ContractError::UnknownBuild`] for a market this crate does not
+    /// serve, before the hook is read; the error from either read,
     /// transient when the node gave no execution answer.
     pub async fn get_guard_hook_perp(&self) -> Result<Address> {
-        let immutables = self.immutables().await.map_err(market_read_error)?;
-        if immutables.era != Era::V1 {
-            return Err(ContractError::UnsupportedEra {
-                era: immutables.era,
-                operation: "get_guard_hook_perp",
-            }
-            .into());
-        }
-        let hook = self.chain.deployments().v1_perp_guard_hook;
-        v1::PerpGuardHook::new(hook, self.chain.provider())
-            .perps(immutables.pool_id)
-            .call()
-            .await
-            .map_err(|error| market_read_error(error.into()))
+        let (_, registered) = self.chain.history().market_registration(self.perp).await?;
+        Ok(registered)
     }
 
-    /// The calldata that liquidates `pos_id` whole on this market's era, for
-    /// a sender not bound to this market (one signer liquidating across
-    /// several); send it to this market's perp at [`GasLimits::LIQUIDATE`].
+    /// The calldata that liquidates `pos_id` whole, for a sender not bound
+    /// to this market (one signer liquidating across several); send it to
+    /// this market's perp at [`GasLimits::LIQUIDATE`].
     ///
-    /// Build `58b42b7` takes the id and the recipient. `v0.2.2` takes an
-    /// amount too, so the position's whole size is read now, at the head:
-    /// the perp amount from `positions` for a taker, the liquidity from
-    /// `makerDetails` for a maker. A size the chain moves between this read
-    /// and the send reverts `MaxAmtExceeded`, one block wide at most; a zero
-    /// size is a position that is gone or not of this role. `v1.0.0` takes
-    /// the same three arguments under the same selectors, and its size is
-    /// read from its own `positions` and `makerDetails` rows.
+    /// A liquidation takes an amount, so the position's whole size is read
+    /// now, at the head: the perp amount from `positions` for a taker, the
+    /// liquidity from `makerDetails` for a maker. The bytes carry that
+    /// amount and no expiry: a position that shrinks before they are sent
+    /// reverts `MaxAmtExceeded`, and one that grows is liquidated in part,
+    /// so a caller holding them past the block rebuilds them, and rebuilds
+    /// them before retrying a size failure. A zero size is a position that
+    /// is gone, or a taker's id read as a maker; a maker's id read as a
+    /// taker usually has a perp amount, and its liquidation reverts
+    /// `Perp::NonTakerPosition`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContractError::UnknownBuild`] for a market this crate does not
+    /// serve, before the size is read; [`ContractError::PositionNotFound`]
+    /// for a zero size; a read without an execution answer is transient.
     pub async fn liquidation_calldata(
         &self,
         role: PositionRole,
@@ -221,36 +201,15 @@ impl MarketReader {
         fee_recipient: Address,
     ) -> Result<Bytes> {
         validate_fee_recipient(fee_recipient)?;
-        let era = self.era().await?;
-        self.liquidation_calldata_for(era, role, pos_id, fee_recipient)
-            .await
+        self.immutables().await?;
+        let amount = self.position_size(role, pos_id).await?;
+        Ok(role.calldata(pos_id, fee_recipient, amount))
     }
 
-    /// Build the liquidation call for an era already resolved by the caller.
-    pub(super) async fn liquidation_calldata_for(
-        &self,
-        era: Era,
-        role: PositionRole,
-        pos_id: U256,
-        fee_recipient: Address,
-    ) -> Result<Bytes> {
-        match era {
-            Era::Legacy => Ok(role.whole_calldata(pos_id, fee_recipient)),
-            Era::Upgradeable => {
-                let amount = self.liquidation_size(role, pos_id).await?;
-                Ok(role.amount_calldata(pos_id, fee_recipient, amount))
-            }
-            Era::V1 => {
-                let amount = self.v1_liquidation_size(role, pos_id).await?;
-                Ok(role.v1_amount_calldata(pos_id, fee_recipient, amount))
-            }
-        }
-    }
-
-    /// The whole size of a `v1.0.0` position: the perp amount of its
-    /// three-word `positions` row for a taker, the liquidity of its
-    /// `makerDetails` row for a maker.
-    async fn v1_liquidation_size(&self, role: PositionRole, pos_id: U256) -> Result<u128> {
+    /// The whole size of a position: the perp amount of its `positions`
+    /// row for a taker, the liquidity of its `makerDetails` row for a
+    /// maker.
+    pub(super) async fn position_size(&self, role: PositionRole, pos_id: U256) -> Result<u128> {
         let perp = v1::Perp::new(self.perp, self.chain.provider());
         let size = match role {
             PositionRole::Taker => {
@@ -276,32 +235,212 @@ impl MarketReader {
         Ok(size)
     }
 
-    /// The whole size of `pos_id` in the units the era's liquidation takes.
-    async fn liquidation_size(&self, role: PositionRole, pos_id: U256) -> Result<u128> {
-        let perp = Perp::new(self.perp, self.chain.provider());
-        let size = match role {
-            PositionRole::Taker => {
-                let position = perp
-                    .positions(pos_id)
-                    .call()
-                    .await
-                    .map_err(|error| market_read_error(error.into()))?;
-                let (perp_atoms, _usd) = unpack_balance_delta(position.delta);
-                perp_atoms.unsigned_abs()
-            }
-            PositionRole::Maker => {
-                perp.makerDetails(pos_id)
-                    .call()
-                    .await
-                    .map_err(|error| market_read_error(error.into()))?
-                    .liquidity
-            }
-        };
-        if size == 0 {
-            return Err(ContractError::PositionNotFound { pos_id }.into());
+    /// The emitters `receipt`'s payouts are read from
+    /// ([`parse_v1_payouts`](crate::events::receipt::parse_v1_payouts)):
+    /// this market, the chain's USDC, and the withdrawal controller that
+    /// served the transaction. The controller is read only when USDC left
+    /// the market: the one the last earlier rotation in the receipt's
+    /// block set, or `withdrawalController()` at that block when it had no
+    /// rotation, else at its parent, or for a market created in that block
+    /// the controller its creation initialized. The writes read their
+    /// receipts through it, and a caller holding a mined receipt reads it
+    /// again here.
+    ///
+    /// # Errors
+    ///
+    /// [`ContractError::MinedControllerUnread`] when a read fails, its
+    /// source saying whether reading again can succeed;
+    /// [`ContractError::MinedEventInvalid`] for a receipt without its block
+    /// position or a
+    /// block whose logs name no controller for it.
+    pub async fn receipt_emitters(&self, receipt: &TransactionReceipt) -> Result<V1Emitters> {
+        let usdc = self.chain.deployments().usdc;
+        if !has_market_transfer(receipt, self.perp, usdc) {
+            return Ok(V1Emitters::new(self.perp, usdc, None));
         }
-        Ok(size)
+        let tx_hash = receipt.transaction_hash;
+        let (Some(block), Some(number), Some(index)) = (
+            receipt.block_hash,
+            receipt.block_number,
+            receipt.transaction_index,
+        ) else {
+            return Err(mined_invalid(tx_hash, "the receipt has no block position"));
+        };
+        let at = ReceiptBlock {
+            tx_hash,
+            block,
+            number,
+            index,
+        };
+        let controller = self.receipt_controller(at).await?;
+        Ok(V1Emitters::new(
+            self.perp,
+            usdc,
+            (!controller.is_zero()).then_some(controller),
+        ))
     }
+
+    async fn receipt_controller(&self, at: ReceiptBlock) -> Result<Address> {
+        let provider = self.chain.provider();
+        let market = v1::Perp::new(self.perp, provider);
+        let rotations = Filter::new()
+            .at_block_hash(at.block)
+            .address(self.perp)
+            .event_signature(v1::Perp::SetWithdrawalController::SIGNATURE_HASH);
+        let logs = provider
+            .get_logs(&rotations)
+            .await
+            .map_err(|e| at.unread(single_block_log_error(at.number, e)))?;
+        if logs.is_empty() {
+            return market
+                .withdrawalController()
+                .block(BlockId::hash(at.block))
+                .call()
+                .await
+                .map_err(|e| at.unread(read_at(e, at.number)));
+        }
+
+        let mut earlier = None;
+        for log in &logs {
+            let position = log.transaction_index.zip(log.log_index).ok_or_else(|| {
+                mined_invalid(at.tx_hash, "a controller rotation has no block position")
+            })?;
+            if position.0 < at.index && earlier.is_none_or(|(last, _)| position > last) {
+                earlier = Some((position, log));
+            }
+        }
+        if let Some((_, log)) = earlier {
+            return decode_raw::<v1::Perp::SetWithdrawalController>(log)
+                .map(|event| event.controller)
+                .map_err(|e| mined_invalid(at.tx_hash, &e.to_string()));
+        }
+
+        let parent = provider
+            .get_block_by_hash(at.block)
+            .await
+            .map_err(|e| at.unread(e.into()))?
+            .ok_or_else(|| at.unread(ContractError::BlockUnavailable { number: at.number }.into()))?
+            .header
+            .parent_hash;
+        match market
+            .withdrawalController()
+            .block(BlockId::hash(parent))
+            .call()
+            .await
+        {
+            Ok(controller) => Ok(controller),
+            Err(CallError::ZeroData(..)) => self
+                .factory_initial_configuration(at.block, at.number, at.index)
+                .await
+                .map(|(_, controller)| controller)
+                .map_err(|error| match error {
+                    PerpCityError::Validation(error) => {
+                        mined_invalid(at.tx_hash, &error.to_string())
+                    }
+                    error => at.unread(error),
+                }),
+            Err(error) => Err(at.unread(read_at(error, at.number.saturating_sub(1)))),
+        }
+    }
+
+    /// The initial beacon and controller from the v1 factory transaction.
+    pub(super) async fn factory_initial_configuration(
+        &self,
+        block: B256,
+        number: u64,
+        index: u64,
+    ) -> Result<(Address, Address)> {
+        let created = v1::PerpFactory::PerpCreated::SIGNATURE_HASH;
+        let initialized = v1::WithdrawalController::ControllerInitialized::SIGNATURE_HASH;
+        let filter = Filter::new()
+            .at_block_hash(block)
+            .event_signature(vec![created, initialized]);
+        let logs = self
+            .chain
+            .provider()
+            .get_logs(&filter)
+            .await
+            .map_err(|e| single_block_log_error(number, e))?;
+        let (transaction, creation_index, beacon) = logs
+            .iter()
+            .find_map(|log| {
+                if log.address() != self.chain.deployments().v1_perp_factory
+                    || log.topic0() != Some(&created)
+                {
+                    return None;
+                }
+                let creation = decode_raw::<v1::PerpFactory::PerpCreated>(log).ok()?;
+                let (tx, event) = log.transaction_index.zip(log.log_index)?;
+                (tx <= index && creation.perp == self.perp).then_some((
+                    tx,
+                    event,
+                    creation.modules.beacon,
+                ))
+            })
+            .ok_or_else(|| ValidationError::DecodeFailed {
+                context: "no factory creation for the market before the transaction".into(),
+            })?;
+        logs.iter()
+            .filter_map(|log| {
+                let (tx, event) = log.transaction_index.zip(log.log_index)?;
+                if tx == transaction
+                    && event < creation_index
+                    && log.topic0() == Some(&initialized)
+                    && decode_raw::<v1::WithdrawalController::ControllerInitialized>(log)
+                        .ok()?
+                        .perp
+                        == self.perp
+                {
+                    Some((event, log.address()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(event, _)| *event)
+            .map(|(_, controller)| (beacon, controller))
+            .ok_or_else(|| {
+                ValidationError::DecodeFailed {
+                    context: "no initial controller in the market's creation transaction".into(),
+                }
+                .into()
+            })
+    }
+}
+
+/// Where a mined receipt sits: its transaction, its block's hash and
+/// number, and its index there.
+#[derive(Clone, Copy)]
+struct ReceiptBlock {
+    tx_hash: B256,
+    block: B256,
+    number: u64,
+    index: u64,
+}
+
+impl ReceiptBlock {
+    /// A failed read for this receipt's payouts.
+    fn unread(self, source: PerpCityError) -> PerpCityError {
+        ContractError::MinedControllerUnread {
+            tx_hash: self.tx_hash,
+            source: Box::new(source),
+        }
+        .into()
+    }
+}
+
+/// A receipt that does not read as the chain wrote it.
+fn mined_invalid(tx_hash: B256, reason: &str) -> PerpCityError {
+    ContractError::MinedEventInvalid {
+        tx_hash,
+        reason: reason.into(),
+    }
+    .into()
+}
+
+/// A read pinned to block `number`, typed as [`pinned_read_error`] and then
+/// [`market_read_error`] type it.
+fn read_at(error: CallError, number: u64) -> PerpCityError {
+    market_read_error(pinned_read_error(error.into(), number))
 }
 
 /// The role a position plays, maker or taker. The two liquidation entry
@@ -315,47 +454,9 @@ pub enum PositionRole {
 }
 
 impl PositionRole {
-    /// Build `58b42b7`'s call: the whole position, no amount.
-    fn whole_calldata(self, pos_id: U256, fee_recipient: Address) -> Bytes {
-        match self {
-            Self::Maker => Perp::liquidateMakerCall {
-                posId: pos_id,
-                liquidationFeeRecipient: fee_recipient,
-            }
-            .abi_encode()
-            .into(),
-            Self::Taker => Perp::liquidateTakerCall {
-                posId: pos_id,
-                liquidationFeeRecipient: fee_recipient,
-            }
-            .abi_encode()
-            .into(),
-        }
-    }
-
-    /// `v0.2.2`'s call: `amount` of the position, liquidity for a maker
-    /// and perp atoms for a taker.
-    fn amount_calldata(self, pos_id: U256, fee_recipient: Address, amount: u128) -> Bytes {
-        match self {
-            Self::Maker => PerpV022::liquidateMakerCall {
-                posId: pos_id,
-                liquidationFeeRecipient: fee_recipient,
-                liquidityAmount: amount,
-            }
-            .abi_encode()
-            .into(),
-            Self::Taker => PerpV022::liquidateTakerCall {
-                posId: pos_id,
-                liquidationFeeRecipient: fee_recipient,
-                perpAmount: amount,
-            }
-            .abi_encode()
-            .into(),
-        }
-    }
-
-    /// `v1.0.0`'s call, the same shape as `v0.2.2`'s.
-    fn v1_amount_calldata(self, pos_id: U256, fee_recipient: Address, amount: u128) -> Bytes {
+    /// The liquidation call: `amount` of the position, liquidity for a
+    /// maker and perp atoms for a taker.
+    fn calldata(self, pos_id: U256, fee_recipient: Address, amount: u128) -> Bytes {
         match self {
             Self::Maker => v1::Perp::liquidateMakerCall {
                 posId: pos_id,
@@ -400,78 +501,64 @@ pub(super) fn validate_fee_recipient(
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::{Address, B256, I256, Signed, U256, address, keccak256};
+    use alloy::primitives::{Address, U256, address, keccak256};
+    use alloy::rpc::types::Log;
     use alloy::sol_types::{SolCall, SolValue};
 
     use super::*;
     use crate::client::{ChainDeployments, mock};
-    use crate::contracts::{Maker, Position, v1};
-    use crate::convert::pack_balance_delta;
+    use crate::contracts::IERC20;
+    use crate::contracts::v1::{Perp, PerpFactory, PerpGuardHook, WithdrawalController};
     use crate::errors::PerpCityError;
+    use crate::history::ChainPoint;
+    use crate::history::test_support::mined_event_log;
     use crate::{HftTransport, TransportConfig};
 
-    const POOL_ID: B256 = B256::repeat_byte(0x99);
     const RECIPIENT: Address = Address::repeat_byte(0x44);
 
-    /// The build is the pool key's hook, read once per market.
+    /// Pool geometry and a matching registration are cached together for each market.
     #[tokio::test]
-    async fn the_build_is_read_from_the_pool_hook_once() {
+    async fn market_reads_and_history_share_the_verified_guard_registration() {
+        assert_eq!(mock::POOL_ID, keccak256(mock::pool_key(30).abi_encode()));
         let (chain, rpc) = mock::chain();
-        let (legacy, upgradeable) = (Address::repeat_byte(0x01), Address::repeat_byte(0x02));
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key(30));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-        assert!(!chain.market(legacy).is_upgradeable().await.unwrap());
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key_hooked(30));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-        assert!(chain.market(upgradeable).is_upgradeable().await.unwrap());
-        assert!(chain.market(upgradeable).is_upgradeable().await.unwrap());
-        assert!(rpc.is_drained(), "two reads per market, then the cache");
-    }
-
-    /// Each build by its hook, against the mocked chain's deployments: the
-    /// pool key first, then the era's pool id view, `poolId()` on `v1.0.0`
-    /// (it has no `POOL_ID()`). Only `v0.2.2` is upgradeable.
-    #[tokio::test]
-    async fn each_build_is_its_chain_s_hook() {
-        let (chain, rpc) = mock::chain();
-        let cases = [
-            (Address::ZERO, Era::Legacy),
-            (mock::V022_HOOK, Era::Upgradeable),
-            (mock::V1_HOOK, Era::V1),
-        ];
-        for (i, (hook, era)) in cases.into_iter().enumerate() {
-            let market = chain.market(Address::repeat_byte(0x01 + i as u8));
-            rpc.call::<Perp::poolKeyCall>(&mock::pool_key_with_hook(30, hook));
-            if era == Era::V1 {
-                rpc.call::<v1::Perp::poolIdCall>(&POOL_ID);
-            } else {
-                rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-            }
-            assert_eq!(market.era().await.unwrap(), era);
-            assert_eq!(market.immutables().await.unwrap().pool_id, POOL_ID);
-            assert_eq!(
-                market.is_upgradeable().await.unwrap(),
-                era == Era::Upgradeable
+        for perp in [Address::repeat_byte(0x01), Address::repeat_byte(0x02)] {
+            let market = chain.market(perp);
+            rpc.immutables_with_hook(mock::V1_HOOK);
+            rpc.registration(perp);
+            assert_eq!(market.immutables().await.unwrap().pool_id, mock::POOL_ID);
+            assert_eq!(market.immutables().await.unwrap().tick_spacing, 30);
+            assert_eq!(market.get_guard_hook_perp().await.unwrap(), perp);
+            rpc.response(&Vec::<Log>::new());
+            assert!(
+                chain
+                    .history()
+                    .market_events(perp, 0, Some(0))
+                    .await
+                    .unwrap()
+                    .is_empty()
             );
-            assert!(rpc.is_drained(), "two reads, then the cache");
+            assert!(
+                rpc.is_drained(),
+                "one registration check per market, then the cache"
+            );
         }
     }
 
-    /// A hook the chain's deployments do not name is an unknown build:
-    /// refused after the pool key, with no pool id read and nothing
-    /// cached, so the next call asks again. The mocked chain's hooks are
-    /// another chain's here, and a real chain's are unknown on the mock.
+    /// A hook that is not the chain's guard hook is an unknown build:
+    /// refused after the pool key with nothing cached, so the next call
+    /// asks again. A hookless pool is one, and
+    /// a real chain's hook is unknown on the mock.
     #[tokio::test]
     async fn an_unknown_hook_is_refused_after_the_pool_key() {
         let (chain, rpc) = mock::chain();
         let market = chain.market(mock::PERP);
         for hook in [
             Address::repeat_byte(0x0e),
-            ChainDeployments::ARBITRUM.v022_perp_guard_hook,
+            Address::ZERO,
             ChainDeployments::ARBITRUM.v1_perp_guard_hook,
         ] {
             rpc.call::<Perp::poolKeyCall>(&mock::pool_key_with_hook(30, hook));
-            let err = market.era().await.unwrap_err();
+            let err = market.immutables().await.unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -483,9 +570,57 @@ mod tests {
             assert!(!err.is_transient());
             assert!(rpc.is_drained(), "one read, nothing cached");
         }
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key_with_hook(30, mock::V022_HOOK));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-        assert!(market.is_upgradeable().await.unwrap());
+        rpc.immutables();
+        assert_eq!(market.immutables().await.unwrap().pool_id, mock::POOL_ID);
+        assert!(rpc.is_drained());
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_market_cannot_receive_an_allowance() {
+        let (client, rpc) = mock::client();
+        for registered in [Address::ZERO, Address::repeat_byte(0x99)] {
+            rpc.immutables_with_hook(mock::V1_HOOK);
+            rpc.registration(registered);
+            let error = client.ensure_approval(U256::ONE).await.unwrap_err();
+            assert!(matches!(
+                error,
+                PerpCityError::Contract(ContractError::UnknownBuild { .. })
+            ));
+            assert!(!error.is_transient());
+        }
+        assert!(rpc.is_drained());
+        assert_eq!(
+            rpc.selectors(),
+            [
+                Perp::poolKeyCall::SELECTOR,
+                PerpGuardHook::perpsCall::SELECTOR
+            ]
+            .repeat(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_checks_the_pinned_implementation_only_when_increasing_allowance() {
+        let (client, rpc) = mock::client();
+        rpc.immutables();
+        rpc.call::<IERC20::allowanceCall>(&U256::ONE);
+        assert_eq!(client.ensure_approval(U256::ONE).await.unwrap(), None);
+        assert!(rpc.storage_blocks().is_empty());
+
+        let actual = Address::repeat_byte(0xee);
+        let expected = client.chain().deployments().v1_perp_impl;
+        rpc.call::<IERC20::allowanceCall>(&U256::ZERO);
+        let hash = rpc.block(42, 500);
+        rpc.storage(actual.into_word().into());
+        let error = client.ensure_approval(U256::ONE).await.unwrap_err();
+        assert!(
+            matches!(error, PerpCityError::Contract(ContractError::UnexpectedImplementation {
+            perp: mock::PERP, block: 42, expected: e, actual: a,
+        }) if e == expected && a == actual)
+        );
+        assert!(!error.is_transient());
+        assert_eq!(rpc.storage_blocks(), [BlockId::hash(hash)]);
+        assert!(rpc.sent().is_empty());
         assert!(rpc.is_drained());
     }
 
@@ -507,30 +642,225 @@ mod tests {
         assert!(rpc.is_drained(), "poolKey only, no modules");
     }
 
-    /// A `v1.0.0` market's tape is refused after the immutables, before the
-    /// modules and before any log request: the decoder has no `v1.0.0`
-    /// position events yet, and a tape without them would report no gap.
+    /// A market's tape addresses name the controller it routes payouts
+    /// through; a market without one has none to scan.
     #[tokio::test]
-    async fn a_v1_market_refuses_its_tape_addresses() {
+    async fn a_market_s_tape_addresses_carry_its_controller() {
+        let controller = Address::repeat_byte(0xc7);
+        for (stored, expected) in [(controller, Some(controller)), (Address::ZERO, None)] {
+            let (chain, rpc) = mock::chain();
+            rpc.immutables();
+            rpc.block(1, 1000);
+            rpc.aggregate(
+                0,
+                [
+                    mock::returns::<Perp::modulesCall>(&mock::modules()),
+                    mock::returns::<Perp::withdrawalControllerCall>(&stored),
+                ],
+            );
+            rpc.response(&[mined_event_log(
+                &Perp::Initialized { version: 1 },
+                mock::PERP,
+                1,
+                0,
+                Some(1000),
+            )]);
+            let addresses = chain.market(mock::PERP).tape_addresses().await.unwrap();
+            assert_eq!(addresses.withdrawal_controller, expected);
+            assert_eq!(
+                (addresses.perp, addresses.beacon),
+                (mock::PERP, mock::BEACON)
+            );
+            assert_eq!(addresses.pool_id, mock::POOL_ID);
+            assert_eq!(
+                addresses.emitters().count(),
+                2 + usize::from(expected.is_some())
+            );
+            assert!(rpc.is_drained());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cold_inventory_recovers_the_first_beacon_from_factory_creation() {
         let (chain, rpc) = mock::chain();
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key_with_hook(30, mock::V1_HOOK));
-        rpc.call::<v1::Perp::poolIdCall>(&POOL_ID);
-        let err = chain.market(mock::PERP).tape_addresses().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PerpCityError::Contract(ContractError::UnsupportedEra {
-                    era: Era::V1,
-                    operation: "tape_addresses",
-                })
+        let market = chain.market(mock::PERP);
+        let new_beacon = Address::repeat_byte(0xb7);
+        let controller = Address::repeat_byte(0xc7);
+        let mut modules = mock::modules();
+        modules.beacon = new_beacon;
+        rpc.immutables();
+        rpc.block(10, 1000);
+        rpc.aggregate(
+            0,
+            [
+                mock::returns::<Perp::modulesCall>(&modules),
+                mock::returns::<Perp::withdrawalControllerCall>(&controller),
+            ],
+        );
+        rpc.response(&[
+            mined_event_log(
+                &Perp::Initialized { version: 1 },
+                mock::PERP,
+                8,
+                1,
+                Some(998),
             ),
-            "{err}"
+            mined_event_log(
+                &Perp::SetBeacon { beacon: new_beacon },
+                mock::PERP,
+                9,
+                3,
+                Some(999),
+            ),
+        ]);
+        rpc.response(&[
+            mined_event_log(
+                &WithdrawalController::ControllerInitialized {
+                    perp: mock::PERP,
+                    capacity: 0,
+                    refillPerSecond: 0,
+                    challengeWindow: Default::default(),
+                },
+                controller,
+                8,
+                2,
+                Some(998),
+            ),
+            mined_event_log(
+                &PerpFactory::PerpCreated {
+                    perp: mock::PERP,
+                    poolId: mock::POOL_ID,
+                    modules: mock::modules(),
+                    initialIndex: U256::ZERO,
+                    emaWindow: Default::default(),
+                    latency: 0,
+                    protocolFee: U256::ZERO,
+                    sqrtPriceX96: Default::default(),
+                    tick: Default::default(),
+                    owner: Address::ZERO,
+                },
+                chain.deployments().v1_perp_factory,
+                8,
+                3,
+                Some(998),
+            ),
+        ]);
+        let inventory = market.tape_addresses().await.unwrap();
+        assert_eq!(inventory.beacon, new_beacon);
+        assert_eq!(
+            inventory.beacon_history.at(ChainPoint {
+                block: 8,
+                log_index: 0
+            }),
+            None
         );
-        assert!(!err.is_transient());
-        assert!(
-            rpc.is_drained(),
-            "poolKey, poolId; no modules, no eth_getLogs"
+        assert_eq!(
+            inventory.beacon_history.at(ChainPoint {
+                block: 9,
+                log_index: 2
+            }),
+            Some(mock::BEACON)
         );
+        assert_eq!(
+            inventory.beacon_history.at(ChainPoint {
+                block: 9,
+                log_index: 3
+            }),
+            Some(new_beacon)
+        );
+        assert!(rpc.is_drained());
+    }
+
+    #[tokio::test]
+    async fn a_cached_inventory_only_scans_the_new_canonical_blocks() {
+        let (chain, rpc) = mock::chain();
+        rpc.immutables();
+        let market = chain.market(mock::PERP);
+        let old = Address::repeat_byte(0x55);
+        let current = Address::repeat_byte(0x66);
+        let configuration = |controller| {
+            rpc.aggregate(
+                0,
+                [
+                    mock::returns::<Perp::modulesCall>(&mock::modules()),
+                    mock::returns::<Perp::withdrawalControllerCall>(&controller),
+                ],
+            );
+        };
+        let first = rpc.block(10, 1000);
+        configuration(old);
+        rpc.response(&[mined_event_log(
+            &Perp::Initialized { version: 1 },
+            mock::PERP,
+            8,
+            2,
+            Some(999),
+        )]);
+        let inventory = market.tape_addresses().await.unwrap();
+        assert_eq!(inventory.controller_starts[&old].block, 8);
+        rpc.block(10, 1000);
+        assert_eq!(market.tape_addresses().await.unwrap(), inventory);
+
+        let mut next = mock::block(11, 1001);
+        next.header.inner.parent_hash = first;
+        rpc.response(&next);
+        configuration(current);
+        rpc.response(&[mined_event_log(
+            &Perp::SetWithdrawalController {
+                controller: current,
+            },
+            mock::PERP,
+            11,
+            1,
+            Some(1001),
+        )]);
+        let inventory = market.tape_addresses().await.unwrap();
+        assert_eq!(inventory.withdrawal_controller, Some(current));
+        assert_eq!(inventory.controller_starts[&old].block, 8);
+        assert_eq!(inventory.controller_starts[&current].block, 11);
+        let scans = rpc.params("eth_getLogs");
+        assert_eq!(scans.len(), 2);
+        assert_eq!(scans[1][0]["fromBlock"], "0xb");
+        assert_eq!(scans[1][0]["toBlock"], "0xb");
+        assert!(rpc.is_drained());
+    }
+
+    /// A cold inventory scans from the deployment's factory block, and a
+    /// provider behind the kept inventory's block gets it unread.
+    #[tokio::test]
+    async fn a_cold_inventory_starts_at_the_factory_block_and_outlives_a_lagging_provider() {
+        let (mocked, _) = mock::chain();
+        let deployments = ChainDeployments {
+            v1_perp_factory_block: 5,
+            ..*mocked.deployments()
+        };
+        let (client, rpc) = mock::client_on(deployments, mocked.chain_id());
+        let market = client.market();
+        rpc.immutables();
+        rpc.block(10, 1000);
+        rpc.aggregate(
+            0,
+            [
+                mock::returns::<Perp::modulesCall>(&mock::modules()),
+                mock::returns::<Perp::withdrawalControllerCall>(&Address::ZERO),
+            ],
+        );
+        rpc.response(&[mined_event_log(
+            &Perp::Initialized { version: 1 },
+            mock::PERP,
+            8,
+            0,
+            Some(998),
+        )]);
+        let inventory = market.tape_addresses().await.unwrap();
+        let scans = rpc.params("eth_getLogs");
+        assert_eq!(scans[0][0]["fromBlock"], "0x5");
+        assert_eq!(scans[0][0]["toBlock"], "0xa");
+
+        rpc.block(9, 999);
+        assert_eq!(market.tape_addresses().await.unwrap(), inventory);
+        assert_eq!(rpc.params("eth_getLogs").len(), 1, "nothing rescanned");
+        assert!(rpc.is_drained());
     }
 
     /// The three-way pool id check on a deployed `v1.0.0` market (the one
@@ -555,192 +885,21 @@ mod tests {
             .await
             .unwrap();
         let cached = chain.market(perp).immutables().await.unwrap();
-        assert_eq!(cached.era, Era::V1);
-        let market = v1::Perp::new(perp, chain.provider());
+        let market = Perp::new(perp, chain.provider());
         let key = market.poolKey().call().await.unwrap();
         let pool_id = market.poolId().call().await.unwrap();
-        assert_eq!(cached.pool_id, pool_id, "immutables() caches poolId()");
+        assert_eq!(cached.pool_id, pool_id, "immutables() derives poolId()");
         assert_eq!(pool_id, keccak256(key.abi_encode()));
         assert_eq!(cached.tick_spacing, key.tickSpacing.as_i32());
     }
 
-    /// A `v1.0.0` taker: the size from its three-word row, then the
-    /// 3-arg call, the same selector as `v0.2.2`'s.
+    /// A taker: the size from its row, then the call by amount. A short
+    /// taker's amount is its perp delta's magnitude.
     #[tokio::test]
-    async fn v1_market_reads_the_taker_size_then_liquidates_by_amount() {
+    async fn a_taker_liquidation_reads_the_size_then_liquidates_by_amount() {
         let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
-        rpc.call::<v1::Perp::positionsCall>(&v1::Position {
-            delta: pack_balance_delta(-2_500_000, 3_000_000),
-            margin: 1_000_000,
-            lastCumlFundingX96: I256::ZERO,
-        });
-        let calldata = client
-            .market()
-            .liquidation_calldata(PositionRole::Taker, U256::from(7u8), RECIPIENT)
-            .await
-            .unwrap();
-        assert_eq!(
-            calldata,
-            Bytes::from(
-                v1::Perp::liquidateTakerCall {
-                    posId: U256::from(7u8),
-                    liquidationFeeRecipient: RECIPIENT,
-                    perpAmount: 2_500_000,
-                }
-                .abi_encode()
-            )
-        );
-        assert_eq!(
-            v1::Perp::liquidateTakerCall::SELECTOR,
-            PerpV022::liquidateTakerCall::SELECTOR
-        );
-        assert_eq!(
-            rpc.selectors(),
-            [
-                Perp::poolKeyCall::SELECTOR,
-                v1::Perp::poolIdCall::SELECTOR,
-                v1::Perp::positionsCall::SELECTOR
-            ]
-        );
-        assert!(rpc.is_drained());
-    }
-
-    /// A `v1.0.0` maker: the liquidity from its seven-word `makerDetails`.
-    #[tokio::test]
-    async fn v1_market_reads_the_maker_liquidity_then_liquidates_by_amount() {
-        let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
-        rpc.call::<v1::Perp::makerDetailsCall>(&v1::Maker {
-            tickLower: Signed::try_from(38_700).unwrap(),
-            tickUpper: Signed::try_from(39_540).unwrap(),
-            liquidity: 335_000_000,
-            lastLpFeeGrowthInsideX128: U256::ZERO,
-            lastCumlFunding: v1::MakerFunding {
-                belowX96: I256::ZERO,
-                withinInventoryX192: I256::ZERO,
-            },
-            lastFundingCorrectionX128: I256::ZERO,
-        });
-        let calldata = client
-            .market()
-            .liquidation_calldata(PositionRole::Maker, U256::from(1u8), RECIPIENT)
-            .await
-            .unwrap();
-        assert_eq!(
-            calldata,
-            Bytes::from(
-                v1::Perp::liquidateMakerCall {
-                    posId: U256::from(1u8),
-                    liquidationFeeRecipient: RECIPIENT,
-                    liquidityAmount: 335_000_000,
-                }
-                .abi_encode()
-            )
-        );
-        assert_eq!(
-            v1::Perp::liquidateMakerCall::SELECTOR,
-            PerpV022::liquidateMakerCall::SELECTOR
-        );
-        assert!(rpc.is_drained());
-    }
-
-    /// A closed `v1.0.0` taker has a zero row: no call is built.
-    #[tokio::test]
-    async fn v1_market_refuses_a_zero_size_liquidation() {
-        let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
-        rpc.call::<v1::Perp::positionsCall>(&v1::Position {
-            delta: I256::ZERO,
-            margin: 0,
-            lastCumlFundingX96: I256::ZERO,
-        });
-        let err = client
-            .market()
-            .liquidation_calldata(PositionRole::Taker, U256::from(2u8), RECIPIENT)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PerpCityError::Contract(ContractError::PositionNotFound { .. })
-            ),
-            "{err}"
-        );
-        assert!(rpc.is_drained());
-    }
-
-    /// A `v1.0.0` market's guard hook entry: one `perps` call to the
-    /// chain's `v1.0.0` hook with the cached pool id, after the immutables.
-    #[tokio::test]
-    async fn v1_market_reads_its_perp_from_the_guard_hook() {
-        let (chain, rpc) = mock::chain();
-        let market = chain.market(mock::PERP);
-        for stored in [mock::PERP, Address::ZERO, Address::repeat_byte(0x0c)] {
-            if stored == mock::PERP {
-                rpc.immutables(Era::V1);
-            }
-            rpc.call::<v1::PerpGuardHook::perpsCall>(&stored);
-            assert_eq!(market.get_guard_hook_perp().await.unwrap(), stored);
-            let (calls, routes) = (rpc.calls(), rpc.call_routes());
-            let asked = v1::PerpGuardHook::perpsCall::abi_decode(calls.last().unwrap()).unwrap();
-            assert_eq!(asked.poolId, mock::POOL_ID);
-            assert_eq!(routes.last().unwrap().1, Some(mock::V1_HOOK));
-            assert!(rpc.is_drained(), "poolKey and poolId once, then perps");
-        }
-    }
-
-    /// An earlier build's pool has no `v1.0.0` hook: refused after the
-    /// immutables, before any hook read.
-    #[tokio::test]
-    async fn an_earlier_build_refuses_the_guard_hook_read() {
-        for era in [Era::Legacy, Era::Upgradeable] {
-            let (chain, rpc) = mock::chain();
-            rpc.immutables(era);
-            let err = chain
-                .market(mock::PERP)
-                .get_guard_hook_perp()
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    PerpCityError::Contract(ContractError::UnsupportedEra {
-                        era: e,
-                        operation: "get_guard_hook_perp",
-                    }) if e == era
-                ),
-                "{err}"
-            );
-            assert!(!err.is_transient());
-            assert!(rpc.is_drained(), "poolKey, POOL_ID; no hook read");
-        }
-    }
-
-    /// A node that fails the hook read without an execution answer is a
-    /// transient failure, not a market with no perp.
-    #[tokio::test]
-    async fn a_failed_guard_hook_read_is_transient() {
-        let (chain, rpc) = mock::chain();
-        rpc.immutables(Era::V1);
-        rpc.fails("upstream unavailable");
-        let err = chain
-            .market(mock::PERP)
-            .get_guard_hook_perp()
-            .await
-            .unwrap_err();
-        assert!(err.is_transient(), "{err}");
-        assert!(rpc.is_drained());
-    }
-
-    /// A build `58b42b7` market: the whole-position call, and no read
-    /// beyond the immutables.
-    #[tokio::test]
-    async fn legacy_market_liquidates_whole_with_the_2_arg_call() {
-        let (client, rpc) = mock::client();
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key(30));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-
+        rpc.immutables();
+        rpc.call::<Perp::positionsCall>(&mock::position_with(-2_500_000, 3_000_000, 1_000_000, 0));
         let calldata = client
             .market()
             .liquidation_calldata(PositionRole::Taker, U256::from(7u8), RECIPIENT)
@@ -752,89 +911,103 @@ mod tests {
                 Perp::liquidateTakerCall {
                     posId: U256::from(7u8),
                     liquidationFeeRecipient: RECIPIENT,
-                }
-                .abi_encode()
-            )
-        );
-        assert!(rpc.is_drained(), "poolKey, POOL_ID");
-    }
-
-    /// A `v0.2.2` market: the position's whole size read first, then the
-    /// 3-arg call. A short taker's amount is its perp delta's magnitude.
-    #[tokio::test]
-    async fn upgradeable_market_reads_the_size_then_liquidates_by_amount() {
-        let (client, rpc) = mock::client();
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key_hooked(30));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
-        rpc.call::<Perp::positionsCall>(&Position {
-            delta: pack_balance_delta(-2_500_000, 3_000_000),
-            ..mock::position(1_000_000)
-        });
-
-        let calldata = client
-            .market()
-            .liquidation_calldata(PositionRole::Taker, U256::from(7u8), RECIPIENT)
-            .await
-            .unwrap();
-        assert_eq!(
-            calldata,
-            Bytes::from(
-                PerpV022::liquidateTakerCall {
-                    posId: U256::from(7u8),
-                    liquidationFeeRecipient: RECIPIENT,
                     perpAmount: 2_500_000,
                 }
                 .abi_encode()
             )
         );
-        assert!(rpc.is_drained(), "POOL_ID, poolKey, positions");
+        assert_eq!(
+            rpc.selectors(),
+            [
+                Perp::poolKeyCall::SELECTOR,
+                PerpGuardHook::perpsCall::SELECTOR,
+                Perp::positionsCall::SELECTOR
+            ]
+        );
+        assert!(rpc.is_drained());
+    }
 
-        // The era is cached; a maker's size is its liquidity.
-        rpc.call::<Perp::makerDetailsCall>(&Maker {
-            liquidity: 9_000_000_000,
-            ..mock::maker(-60, 60, 0)
-        });
+    /// A maker: the liquidity from its `makerDetails`.
+    #[tokio::test]
+    async fn a_maker_liquidation_reads_the_liquidity_then_liquidates_by_amount() {
+        let (client, rpc) = mock::client();
+        rpc.immutables();
+        rpc.call::<Perp::makerDetailsCall>(&mock::maker(38_700, 39_540, 335_000_000));
         let calldata = client
             .market()
-            .liquidation_calldata(PositionRole::Maker, U256::from(8u8), RECIPIENT)
+            .liquidation_calldata(PositionRole::Maker, U256::from(1u8), RECIPIENT)
             .await
             .unwrap();
         assert_eq!(
             calldata,
             Bytes::from(
-                PerpV022::liquidateMakerCall {
-                    posId: U256::from(8u8),
+                Perp::liquidateMakerCall {
+                    posId: U256::from(1u8),
                     liquidationFeeRecipient: RECIPIENT,
-                    liquidityAmount: 9_000_000_000,
+                    liquidityAmount: 335_000_000,
                 }
                 .abi_encode()
             )
         );
-        assert!(rpc.is_drained(), "makerDetails only");
+        assert!(rpc.is_drained());
     }
 
-    /// A zero size on a `v0.2.2` market is a position that is gone or not
-    /// of this role: named, not sent to revert `ZeroLiquidity`.
+    /// A closed taker has a zero row, and a position that is gone or not a
+    /// maker has no liquidity: named, and no call is built.
     #[tokio::test]
-    async fn upgradeable_market_names_a_vanished_position() {
+    async fn a_zero_size_liquidation_is_refused() {
         let (client, rpc) = mock::client();
-        rpc.call::<Perp::poolKeyCall>(&mock::pool_key_hooked(30));
-        rpc.call::<Perp::POOL_IDCall>(&POOL_ID);
+        rpc.immutables();
+        rpc.call::<Perp::positionsCall>(&mock::position(0));
         rpc.call::<Perp::makerDetailsCall>(&mock::maker(-60, 60, 0));
+        for role in [PositionRole::Taker, PositionRole::Maker] {
+            let err = client
+                .market()
+                .liquidation_calldata(role, U256::from(2u8), RECIPIENT)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PerpCityError::Contract(ContractError::PositionNotFound { pos_id })
+                        if pos_id == U256::from(2u8)
+                ),
+                "{err}"
+            );
+        }
+        assert!(rpc.is_drained());
+    }
 
-        let err = client
-            .market()
-            .liquidation_calldata(PositionRole::Maker, U256::from(8u8), RECIPIENT)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PerpCityError::Contract(ContractError::PositionNotFound { pos_id })
-                    if pos_id == U256::from(8u8)
-            ),
-            "{err}"
-        );
+    /// Only a positive registration can satisfy later requests from the cache.
+    #[tokio::test]
+    async fn a_market_reads_its_perp_from_the_guard_hook() {
+        for stored in [mock::PERP, Address::ZERO, Address::repeat_byte(0x0c)] {
+            let (chain, rpc) = mock::chain();
+            let market = chain.market(mock::PERP);
+            rpc.immutables_with_hook(mock::V1_HOOK);
+            rpc.call::<PerpGuardHook::perpsCall>(&stored);
+            assert_eq!(market.get_guard_hook_perp().await.unwrap(), stored);
+            if stored == mock::PERP {
+                assert_eq!(market.get_guard_hook_perp().await.unwrap(), stored);
+            }
+            let (calls, routes) = (rpc.calls(), rpc.call_routes());
+            let asked = PerpGuardHook::perpsCall::abi_decode(calls.last().unwrap()).unwrap();
+            assert_eq!(asked.poolId, mock::POOL_ID);
+            assert_eq!(routes.last().unwrap().1, Some(mock::V1_HOOK));
+            assert!(rpc.is_drained(), "poolKey once, then perps");
+        }
+    }
+
+    /// A node that fails the hook read without an execution answer is a
+    /// transient failure, not a market with no perp.
+    #[tokio::test]
+    async fn a_failed_guard_hook_read_is_transient() {
+        let (chain, rpc) = mock::chain();
+        rpc.immutables_with_hook(mock::V1_HOOK);
+        rpc.fails("upstream unavailable");
+        let market = chain.market(mock::PERP);
+        let err = market.get_guard_hook_perp().await.unwrap_err();
+        assert!(err.is_transient(), "{err}");
         assert!(rpc.is_drained());
     }
 }

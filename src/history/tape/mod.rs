@@ -3,28 +3,28 @@
 //!
 //! A [`TapeEvent`] is a [`MarketEvent`] with its chain position, so a
 //! stored tape row and a live feed event carry the same vocabulary — the
-//! only difference is which transport delivered the log. Logs the decoder
-//! does not recognize (ERC-721 approvals, admin events) are skipped, as
-//! the live feed skips them.
+//! only difference is which transport delivered the log. A market's own
+//! contracts emit nothing outside the vocabulary.
 //!
-//! [`market_events`] covers what the perp itself emits. That includes
-//! [`MarketEvent::PositionTransferred`] — the position NFT's mint, burn
-//! and mid-life transfers — so who held a position at a given block is a
-//! fold of the tape: [`OwnershipLog`]. Trade events name a position id
-//! and never a wallet, so that fold is how a market's activity is
-//! attributed to the addresses behind it. A market's state has two more
-//! sources, at other addresses: its index, [`MarketEvent::IndexUpdated`]
-//! from the beacon, and its liquidity, [`MarketEvent::ModifyLiquidity`] from
-//! the PoolManager, which logs every perp pool's liquidity change under
-//! the pool's id. [`market_tape`] reads all three in one chain order, so a
-//! fold that rebuilds the market from its events has everything the chain
-//! said about it; [`market_events`] stays the one-address scan.
+//! [`market_events`] covers what the perp itself emits. That includes who
+//! owns each position: a position has one recorded owner, stated by
+//! [`V1Event::PositionOwnerUpdated`](crate::events::V1Event::PositionOwnerUpdated)
+//! at its open, its close and a backstop, so who held a position at
+//! a given block is a fold of the tape: [`OwnershipLog`]. A market's state
+//! has more sources, at other addresses: its index,
+//! [`MarketEvent::IndexUpdated`] from the beacon; its liquidity,
+//! [`MarketEvent::ModifyLiquidity`] from the PoolManager, which logs every
+//! perp pool's liquidity change under the pool's id; and its
+//! payouts, from the withdrawal controller. [`market_tape`] reads them all
+//! in one chain order, so a fold that rebuilds the market from its events
+//! has everything the chain said about it; [`market_events`] stays the
+//! one-address scan.
 //!
 //! Chain order has two sources: within one response, every production
 //! client returns `eth_getLogs` results by block then log index; across
 //! responses, the scan reads its windows in range order. Folds that
 //! depend on it say so — [`OwnershipLog::fold`] debug-asserts each
-//! position's transfers arrive strictly increasing.
+//! position's owner updates arrive strictly increasing.
 
 mod custody;
 mod lenses;
@@ -32,16 +32,21 @@ mod read;
 mod view;
 
 use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::result::Result as StdResult;
 use std::slice;
 
 use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
+use alloy::sol_types::SolEvent;
 use serde::{Deserialize, Serialize};
 
+use crate::contracts::v1::{IBeacon, Perp};
 use crate::errors::ValidationError;
-use crate::events::MarketEvent;
+use crate::events::{
+    MarketEvent, decode_raw, decode_shared_log, decode_v1_controller_log, decode_v1_perp_log,
+};
 
 use super::fold::{Arrival, Sample};
 
@@ -50,7 +55,7 @@ pub use self::lenses::{Swap, SwapAction};
 pub use self::read::{latest_market_events, market_events, market_tape};
 
 pub(in crate::history) use self::read::{
-    latest_market_events_with, market_events_with, market_logs_with, market_tape_with,
+    check_perp, latest_market_events_with, market_events_with, market_logs_with, market_tape_with,
     markets_tape_with, stamp_timestamps,
 };
 
@@ -59,7 +64,7 @@ pub(in crate::history) use self::read::{
 ///
 /// Two events in the same block still compare, which is what a join
 /// across series (a fill against the index print before it, a trade
-/// against the transfer that handed the position over) needs.
+/// against the backstop that handed the position over) needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ChainPoint {
     /// Block the log landed in.
@@ -68,9 +73,57 @@ pub struct ChainPoint {
     pub log_index: u64,
 }
 
+impl ChainPoint {
+    pub(crate) fn from_log(log: &Log) -> StdResult<Self, ValidationError> {
+        log.block_number
+            .zip(log.log_index)
+            .map(|(block, log_index)| Self { block, log_index })
+            .ok_or_else(|| ValidationError::DecodeFailed {
+                context: format!("event from {} has no mined position", log.address()),
+            })
+    }
+}
+
+/// Which beacon served the market at each chain point. Ordered by the
+/// market's initialization and `SetBeacon` logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<(ChainPoint, Address)>",
+    into = "Vec<(ChainPoint, Address)>"
+)]
+pub struct BeaconHistory(BTreeMap<ChainPoint, Address>);
+
+impl From<Vec<(ChainPoint, Address)>> for BeaconHistory {
+    fn from(entries: Vec<(ChainPoint, Address)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl From<BeaconHistory> for Vec<(ChainPoint, Address)> {
+    fn from(history: BeaconHistory) -> Self {
+        history.0.into_iter().collect()
+    }
+}
+
+impl BeaconHistory {
+    /// The beacon configured at `point`, if the history reaches that far.
+    pub fn at(&self, point: ChainPoint) -> Option<Address> {
+        self.0
+            .range(..=point)
+            .next_back()
+            .map(|(_, beacon)| *beacon)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// One market event with its chain position.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TapeEvent {
+    /// Address that emitted the log. Claim IDs are local to this controller.
+    pub emitter: Address,
     /// Block the event landed in.
     pub block_number: u64,
     /// Hash of that block, so a state rebuilt from the tape carries the
@@ -141,6 +194,7 @@ impl TapeEvent {
                 ),
             })?;
         Ok(Self {
+            emitter: log.address(),
             block_number,
             block_hash,
             log_index,
@@ -151,23 +205,206 @@ impl TapeEvent {
     }
 }
 
-/// The three addresses a market's tape is read from.
+/// The addresses a market's tape is read from.
 ///
-/// A market's events come from its own contract; its index from the
-/// beacon it is configured with; its liquidity from the shared PoolManager,
-/// which logs every pool's liquidity under the pool's id. The client knows
-/// all three ([`MarketReader::tape_addresses`](crate::MarketReader::tape_addresses));
+/// A market's events come from its own contract; its payouts from its
+/// withdrawal controller; its index from the beacon it is configured with;
+/// its liquidity from the shared PoolManager, which logs every pool's
+/// liquidity under the pool's id. The client knows them all
+/// ([`MarketReader::tape_addresses`](crate::MarketReader::tape_addresses));
 /// the handle only needs to be told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TapeAddresses {
     /// The market.
     pub perp: Address,
     /// The beacon the market reads its index from.
     pub beacon: Address,
+    /// Initialization and changes to the beacon in chain order. An empty
+    /// history treats `beacon` as the source for the whole range.
+    #[serde(default, skip_serializing_if = "BeaconHistory::is_empty")]
+    pub beacon_history: BeaconHistory,
     /// The chain's PoolManager.
     pub pool_manager: Address,
     /// The market's pool, as the PoolManager keys it.
     pub pool_id: B256,
+    /// The market's withdrawal controller, which emits whether each payout
+    /// was paid or escrowed. `None` for a market that routes payouts
+    /// straight to their recipient.
+    pub withdrawal_controller: Option<Address>,
+    /// Earliest chain point where each controller became a source for this market.
+    /// A controller remains a source for outstanding claims after rotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_starts: BTreeMap<Address, ChainPoint>,
+    /// Last block through which beacon and controller configuration has been resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_block: Option<u64>,
+}
+
+impl TapeAddresses {
+    pub(crate) const ROTATION_TOPICS: [B256; 2] = [
+        Perp::SetBeacon::SIGNATURE_HASH,
+        Perp::SetWithdrawalController::SIGNATURE_HASH,
+    ];
+
+    /// The contracts whose every log is this market's: its perp, its
+    /// beacon and its controller. What a filter by address names.
+    pub fn emitters(&self) -> impl Iterator<Item = Address> {
+        let mut beacons: BTreeSet<_> = self.beacon_history.0.values().copied().collect();
+        beacons.insert(self.beacon);
+        [self.perp]
+            .into_iter()
+            .chain(beacons)
+            .chain(
+                self.withdrawal_controller
+                    .filter(|address| !self.controller_starts.contains_key(address)),
+            )
+            .chain(self.controller_starts.keys().copied())
+    }
+
+    /// Advance [`Self::controller_block`] to `block` once a scan has
+    /// followed every rotation through it. An inventory that was never
+    /// resolved stays so: its configuration before the scan is not known.
+    pub(crate) fn resolved_through(&mut self, block: u64) {
+        if let Some(resolved) = &mut self.controller_block {
+            *resolved = (*resolved).max(block);
+        }
+    }
+
+    /// Record the initial beacon before applying any rotations.
+    pub(crate) fn set_initial_beacon(&mut self, point: ChainPoint, beacon: Address) {
+        self.beacon_history.0.insert(point, beacon);
+        self.beacon = beacon;
+    }
+
+    /// Track a beacon or controller change. Returns a newly required emitter.
+    pub(crate) fn follow_rotation(
+        &mut self,
+        log: &Log,
+    ) -> StdResult<Option<Address>, ValidationError> {
+        if log.address() != self.perp {
+            return Ok(None);
+        }
+        if log.topic0() == Some(&Perp::SetBeacon::SIGNATURE_HASH) {
+            let beacon = decode_raw::<Perp::SetBeacon>(log)?.beacon;
+            let point = ChainPoint::from_log(log)?;
+            let known =
+                self.beacon == beacon || self.beacon_history.0.values().any(|b| *b == beacon);
+            if self.beacon_history.is_empty() {
+                self.set_initial_beacon(
+                    ChainPoint {
+                        block: 0,
+                        log_index: 0,
+                    },
+                    self.beacon,
+                );
+            }
+            self.beacon_history.0.insert(point, beacon);
+            self.beacon = *self
+                .beacon_history
+                .0
+                .last_key_value()
+                .expect("just inserted")
+                .1;
+            return Ok((!known).then_some(beacon));
+        }
+        if log.topic0() != Some(&Perp::SetWithdrawalController::SIGNATURE_HASH) {
+            return Ok(None);
+        }
+        let controller = decode_raw::<Perp::SetWithdrawalController>(log)?.controller;
+        if controller.is_zero()
+            || self.controller_starts.contains_key(&controller)
+            || self.withdrawal_controller == Some(controller)
+        {
+            return Ok(None);
+        }
+        self.controller_starts
+            .insert(controller, ChainPoint::from_log(log)?);
+        Ok(Some(controller))
+    }
+
+    /// Whether `log` is one this market's tape reads: from its perp, its
+    /// beacon or its controller, or the PoolManager's for its pool.
+    pub fn reads(&self, log: &Log) -> bool {
+        let from = log.address();
+        from == self.perp
+            || self.is_beacon_at(log)
+            || self.controller_starts.get(&from).map_or_else(
+                || Some(from) == self.withdrawal_controller,
+                |start| {
+                    log.block_number
+                        .zip(log.log_index)
+                        .is_none_or(|(block, log_index)| ChainPoint { block, log_index } >= *start)
+                },
+            )
+            || (from == self.pool_manager && log.topics().get(1) == Some(&self.pool_id))
+    }
+
+    fn is_beacon_at(&self, log: &Log) -> bool {
+        if self.beacon_history.is_empty() {
+            return log.address() == self.beacon;
+        }
+        ChainPoint::from_log(log)
+            .ok()
+            .and_then(|point| self.beacon_history.at(point))
+            == Some(log.address())
+    }
+
+    /// Decode `log` as this market's: the one decoder the tape, the feed
+    /// and a recording share. Every log decodes by who emitted it: the
+    /// perp's and the controller's as theirs, the beacon's only as its
+    /// print, the PoolManager's only as the pool's events.
+    ///
+    /// `Ok(None)` skips logs outside this market or vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::DecodeFailed`] for a log of the vocabulary that
+    /// will not decode, and for a topic the market's perp or controller
+    /// emitted that this vocabulary lacks: an implementation other than
+    /// the one the crate binds. Either is a gap in the market's record.
+    pub fn decode(&self, log: &Log) -> StdResult<Option<MarketEvent>, ValidationError> {
+        if !self.reads(log) {
+            return Ok(None);
+        }
+        let from = log.address();
+        let from_beacon = self.is_beacon_at(log);
+        if from == self.perp || (!from_beacon && from != self.pool_manager) {
+            return decode_as(self.perp, Some(from), log);
+        }
+        // The topic picks the decoder before any data is read: the other
+        // emitter's topic is not this one's event, and not a gap.
+        let print = log.topic0() == Some(&IBeacon::IndexUpdated::SIGNATURE_HASH);
+        if print != from_beacon {
+            return Ok(None);
+        }
+        decode_shared_log(log)
+    }
+}
+
+/// [`TapeAddresses::decode`] for a market known by its perp and its
+/// controller.
+pub(in crate::history) fn decode_as(
+    perp: Address,
+    withdrawal_controller: Option<Address>,
+    log: &Log,
+) -> StdResult<Option<MarketEvent>, ValidationError> {
+    let from = log.address();
+    let event = if from == perp {
+        decode_v1_perp_log(log)?
+    } else if Some(from) == withdrawal_controller {
+        decode_v1_controller_log(log)?
+    } else {
+        return decode_shared_log(log);
+    };
+    match event {
+        Some(event) => Ok(Some(MarketEvent::V1(event))),
+        None => Err(ValidationError::DecodeFailed {
+            context: format!(
+                "{from} emitted topic {:?}, which this vocabulary lacks",
+                log.topic0()
+            ),
+        }),
+    }
 }
 
 /// Whether a tape read includes the PoolManager's logs for each market's

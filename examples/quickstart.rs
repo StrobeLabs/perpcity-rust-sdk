@@ -1,4 +1,5 @@
-//! Minimal PerpCity quickstart — open a long, then close it by reversing.
+//! Minimal PerpCity quickstart on a `v1.0.0` market: open a long, close it,
+//! and read how the close was paid.
 //!
 //! ```bash
 //! # Set these in .env or export them:
@@ -12,6 +13,7 @@
 
 use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
+use perpcity_sdk::events::receipt::V1Settlement;
 use perpcity_sdk::*;
 use std::env;
 
@@ -59,45 +61,62 @@ async fn main() -> Result<()> {
     .checked()
     .await?;
     let client = PerpClient::new(chain.market(perp), signer);
-    println!("connected to {rpc_url}");
+    println!("connected to Arbitrum Sepolia");
 
     // -- Warm caches --
     client.sync_nonce().await?;
     client.chain().refresh_gas().await?;
-    client.ensure_approval(U256::MAX).await?;
+    client.ensure_approval(U256::from(10_000_000u64)).await?;
 
     // -- Read market state --
     let config = client.market().get_config().await?;
     println!("pool price: {:.2}", config.pool_price);
 
-    // -- Open a long with 10 USDC margin (perp_delta > 0 = long) --
-    let open = client
+    // -- Open a long of 1 perp with 10 USDC margin (perp_delta > 0 = long) --
+    // A buy's limit is the most USDC it may cost: here the pool price of one
+    // perp (both tokens have six decimals) plus 5%. The fee bound is sized
+    // for a swap of that volume at the market's rates.
+    // Scaled by 1.05 before the shift and rounded up, so the allowance is
+    // at least one atom however small the price.
+    let scaled = config.pool_price.x96() * U256::from(1_050_000u64);
+    let cost_limit = UsdcAtoms::try_from((scaled + (U256::ONE << 96) - U256::ONE) >> 96)?;
+    let fee = MaxTotalFee::ForVolume(cost_limit);
+    let opened = client
         .open_taker(
-            &OpenTakerParams {
-                margin: 10.0,
-                perp_delta: 1.0,
-                amt1_limit: 0,
+            client.address(),
+            &ExactOpenTakerParams {
+                margin: UsdcAtoms::new(10_000_000),
+                perp_delta: PerpDelta::new(1_000_000),
+                amt1_limit: cost_limit,
             },
+            fee,
             Urgency::Normal,
         )
         .await?;
-    let pos_id = open.pos_id;
-    println!("opened position {pos_id}");
+    let pos_id = opened.pos_id;
+    println!("opened position {pos_id} for {}", client.address());
 
-    // -- Close it by adjusting the taker with the opposing perp delta --
+    // -- Close it: its perp amount is read and reversed to the atom --
     client.chain().refresh_gas().await?;
-    let result = client
-        .adjust_taker(
-            &AdjustTakerParams {
-                pos_id,
-                margin_delta: 0.0,
-                perp_delta: -1.0,
-                amt1_limit: u128::MAX,
-            },
-            Urgency::Normal,
-        )
+    let closed = client
+        .close_taker(pos_id, None, fee, Urgency::Normal)
         .await?;
-    println!("closed: {}", result.tx_hash);
+    println!("closed: {}", closed.tx_hash);
+
+    // -- The equity is a payout: paid at once, or escrowed in the market's
+    // withdrawal controller as a claim to release after its challenge window.
+    for payout in &closed.payouts {
+        match payout.settlement() {
+            V1Settlement::Escrowed {
+                controller,
+                claim_id,
+            } => println!(
+                "{} USDC atoms escrowed as claim {claim_id} at {controller}",
+                payout.net().atoms()
+            ),
+            _ => println!("{} USDC atoms paid", payout.net().atoms()),
+        }
+    }
 
     Ok(())
 }

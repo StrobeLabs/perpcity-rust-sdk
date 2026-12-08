@@ -552,18 +552,6 @@ impl<M> Arrivals<M> {
         &self.arrivals
     }
 
-    /// Every arrival kept, mutably: for a fold filling a mark at a cut.
-    /// Points are not to be changed.
-    pub(crate) fn arrivals_mut(&mut self) -> &mut [Arrival<M>] {
-        &mut self.arrivals
-    }
-
-    /// Drop the arrivals `unwanted` says so of: for a fold removing, at a
-    /// cut, what the segment before it had already recorded.
-    pub(crate) fn drop_where(&mut self, mut unwanted: impl FnMut(&Arrival<M>) -> bool) {
-        self.arrivals.retain(|a| !unwanted(a));
-    }
-
     /// The last arrival.
     pub fn last(&self) -> Option<&Arrival<M>> {
         self.arrivals.last()

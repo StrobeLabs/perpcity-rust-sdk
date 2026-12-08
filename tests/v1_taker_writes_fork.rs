@@ -40,7 +40,7 @@ use perpcity_sdk::contracts::v1::{
 };
 use perpcity_sdk::errors::decode::try_extract_revert;
 use perpcity_sdk::{
-    ChainReader, Era, ExactAdjustTakerParams, ExactOpenTakerParams, HftTransport, MaxTotalFee,
+    ChainReader, ExactAdjustTakerParams, ExactOpenTakerParams, HftTransport, MaxTotalFee,
     NotReplaceableReason, PerpCityError, PerpClient, PerpDelta, TransactionError, TransportConfig,
     Urgency, UsdcAtoms, UsdcDelta, V1TakerAdjustment, V1TakerReplacement, ValidationError,
 };
@@ -151,7 +151,8 @@ async fn raw(fork: &SepoliaFork, method: &str, params: Value) -> Value {
 }
 
 /// Send `data` to `to` from an impersonated `from` and require it to mine
-/// successfully (automine is on).
+/// successfully. Automine is on, but Anvil can answer the send before the
+/// block is sealed, so the receipt is polled.
 async fn send_as(fork: &SepoliaFork, from: Address, to: Address, data: Vec<u8>) {
     let probe = ProviderBuilder::new().connect_http(fork.url.parse().unwrap());
     raw(fork, "anvil_impersonateAccount", serde_json::json!([from])).await;
@@ -175,17 +176,21 @@ async fn send_as(fork: &SepoliaFork, from: Address, to: Address, data: Vec<u8>) 
         .await,
     )
     .unwrap();
+    let mut receipt = None;
+    for _ in 0..50 {
+        receipt = probe.get_transaction_receipt(hash).await.unwrap();
+        if receipt.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
     raw(
         fork,
         "anvil_stopImpersonatingAccount",
         serde_json::json!([from]),
     )
     .await;
-    let receipt = probe
-        .get_transaction_receipt(hash)
-        .await
-        .unwrap()
-        .expect("automine mined it");
+    let receipt = receipt.expect("automine mined it within five seconds");
     assert!(receipt.status(), "the impersonated send reverted");
 }
 
@@ -284,7 +289,6 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     let signer: PrivateKeySigner = w.signer.clone();
     let client = PerpClient::new(chain.market(perp), signer);
     client.sync_nonce().await.unwrap();
-    assert_eq!(client.market().era().await.unwrap(), Era::V1);
     let rates = client.market().get_taker_fee_rates().await.unwrap();
     assert_eq!(u64::from(rates.protocol_fee.e6()), PROTOCOL_FEE);
     assert_eq!(
@@ -318,7 +322,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     client.chain().refresh_gas().await.unwrap();
     let before = wall_secs();
     let opened = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(10_000_000, OPEN_SIZE, amt1_limit),
             MaxTotalFee::ForVolume(amt1_limit),
             Urgency::Normal,
@@ -380,7 +385,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     let expected_cap = expected_fee_cap(&w.provider, perp, volume).await;
     client.chain().refresh_gas().await.unwrap();
     let reduced = client
-        .adjust_taker_v1(
+        .adjust_taker(
             &ExactAdjustTakerParams {
                 pos_id: taker,
                 margin_delta: UsdcDelta::ZERO,
@@ -416,7 +421,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
         amt1_limit: UsdcAtoms::ZERO,
     };
     let err = client
-        .adjust_taker_v1(
+        .adjust_taker(
             &flip,
             MaxTotalFee::Exact(UsdcAtoms::new(v1_fork::MAX_TOTAL_FEE.into())),
             true,
@@ -463,7 +468,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     raw(&fork, "evm_mine", serde_json::json!([])).await;
     client.chain().refresh_gas().await.unwrap();
     let flipped = client
-        .adjust_taker_v1(
+        .adjust_taker(
             &flip,
             MaxTotalFee::Exact(UsdcAtoms::new(v1_fork::MAX_TOTAL_FEE.into())),
             false,
@@ -520,7 +525,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     let expected_cap = expected_fee_cap(&w.provider, perp, volume).await;
     client.chain().refresh_gas().await.unwrap();
     let closed = client
-        .close_taker_v1(taker, None, MaxTotalFee::ForVolume(volume), Urgency::Normal)
+        .close_taker(taker, None, MaxTotalFee::ForVolume(volume), Urgency::Normal)
         .await
         .unwrap();
     assert_eq!(closed.pos_id, taker);
@@ -544,7 +549,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     client.chain().refresh_gas().await.unwrap();
     let fee = MaxTotalFee::Exact(UsdcAtoms::new(v1_fork::MAX_TOTAL_FEE.into()));
     let short = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(10_000_000, -SHORT_SIZE, UsdcAtoms::ZERO),
             fee,
             Urgency::Normal,
@@ -555,7 +561,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     v1_fork::measure_gas(&w.provider, short.tx_hash, "taker-open-short").await;
     client.chain().refresh_gas().await.unwrap();
     let closed = client
-        .close_taker_v1(short.pos_id, None, fee, Urgency::Normal)
+        .close_taker(short.pos_id, None, fee, Urgency::Normal)
         .await
         .unwrap();
     assert_eq!(closed.pos_id, short.pos_id);
@@ -582,7 +588,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     assert!(quote.ticks_crossed.len() >= 3, "{:?}", quote.ticks_crossed);
     client.chain().refresh_gas().await.unwrap();
     let long = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(10_000_000, OPEN_SIZE, quote.amt1_limit(100)),
             fee,
             Urgency::Normal,
@@ -592,7 +599,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     v1_fork::measure_gas(&w.provider, long.tx_hash, "taker-open-long").await;
     client.chain().refresh_gas().await.unwrap();
     let reduced = client
-        .adjust_taker_v1(
+        .adjust_taker(
             &ExactAdjustTakerParams {
                 pos_id: long.pos_id,
                 margin_delta: UsdcDelta::ZERO,
@@ -628,7 +635,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     assert!(sell.ticks_crossed.len() >= 3, "{:?}", sell.ticks_crossed);
     client.chain().refresh_gas().await.unwrap();
     let closed = client
-        .close_taker_v1(long.pos_id, None, fee, Urgency::Normal)
+        .close_taker(long.pos_id, None, fee, Urgency::Normal)
         .await
         .unwrap();
     assert_eq!(closed.pos_id, long.pos_id);
@@ -647,7 +654,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     let small = UsdcAtoms::new(6_000_000);
     let expected_cap = expected_fee_cap(&w.provider, perp, small).await;
     let err = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(10_000_000, 100_000, small),
             MaxTotalFee::ForVolume(small),
             Urgency::Normal,
@@ -676,7 +684,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     // send, needs fresh gas data.
     client.chain().refresh_gas().await.unwrap();
     let replaced_at = wall_secs();
-    let (replaced, _) = tokio::join!(client.replace_v1_taker(stuck, Urgency::High), async {
+    let (replaced, _) = tokio::join!(client.replace_taker(stuck, Urgency::High), async {
         sleep(Duration::from_secs(3)).await;
         raw(&fork, "evm_mine", serde_json::json!([])).await;
     });
@@ -740,7 +748,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     client.sync_nonce().await.unwrap();
     client.chain().refresh_gas().await.unwrap();
     let err = client
-        .adjust_taker_v1(
+        .adjust_taker(
             &ExactAdjustTakerParams {
                 pos_id: replaced.pos_id,
                 margin_delta: UsdcDelta::ZERO,
@@ -767,7 +775,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     sleep(Duration::from_secs(2)).await;
     client.chain().refresh_gas().await.unwrap();
     let (replaced_adjustment, _) =
-        tokio::join!(client.replace_v1_taker(stuck, Urgency::High), async {
+        tokio::join!(client.replace_taker(stuck, Urgency::High), async {
             sleep(Duration::from_secs(3)).await;
             raw(&fork, "evm_mine", serde_json::json!([])).await;
         });
@@ -798,7 +806,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     client.sync_nonce().await.unwrap();
     client.chain().refresh_gas().await.unwrap();
     let err = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(10_000_000, 100_000, small),
             MaxTotalFee::ForVolume(small),
             Urgency::Normal,
@@ -814,7 +823,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
         .unwrap()
         .unwrap();
     client.chain().refresh_gas().await.unwrap();
-    let err1 = client.replace_v1_taker(s, Urgency::High).await.unwrap_err();
+    let err1 = client.replace_taker(s, Urgency::High).await.unwrap_err();
     let PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
         original,
         nonce,
@@ -832,7 +841,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     let r1 = *r1;
     // The node dropped S for R1, so S is no longer a hash to replace.
     client.chain().refresh_gas().await.unwrap();
-    let again = client.replace_v1_taker(s, Urgency::High).await.unwrap_err();
+    let again = client.replace_taker(s, Urgency::High).await.unwrap_err();
     assert!(
         matches!(
             again,
@@ -852,7 +861,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
         .unwrap()
         .unwrap();
     client.chain().refresh_gas().await.unwrap();
-    let (r2, _) = tokio::join!(client.replace_v1_taker(r1, Urgency::High), async {
+    let (r2, _) = tokio::join!(client.replace_taker(r1, Urgency::High), async {
         sleep(Duration::from_secs(3)).await;
         raw(&fork, "evm_mine", serde_json::json!([])).await;
     });
@@ -884,10 +893,7 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     // After R2 mined, neither earlier hash is known: nothing to replace.
     for hash in [s, r1] {
         client.chain().refresh_gas().await.unwrap();
-        let late = client
-            .replace_v1_taker(hash, Urgency::High)
-            .await
-            .unwrap_err();
+        let late = client.replace_taker(hash, Urgency::High).await.unwrap_err();
         assert!(
             matches!(
                 late,
@@ -906,7 +912,8 @@ async fn v1_taker_writes_on_a_sepolia_fork() {
     // ── Liquidation: an under-margined taker ────────────────────────
     client.chain().refresh_gas().await.unwrap();
     let lev = client
-        .open_taker_v1(
+        .open_taker(
+            client.address(),
             &open_params(5_200_000, 400_000, UsdcAtoms::new(u128::MAX)),
             MaxTotalFee::Exact(UsdcAtoms::new(v1_fork::MAX_TOTAL_FEE.into())),
             Urgency::Normal,

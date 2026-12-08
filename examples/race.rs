@@ -73,14 +73,28 @@ async fn main() -> Result<()> {
     phase_times.push(("refresh_gas", ms(t)));
 
     // ── Phase: ensure_approval ───────────────────────────────────────
+    let margin = UsdcAtoms::new(10_000_000);
+    let allowance = U256::from(margin.atoms()) * U256::from(iterations);
     let t = Instant::now();
-    client.ensure_approval(U256::MAX).await?;
+    client.ensure_approval(allowance).await?;
     phase_times.push(("ensure_approval", ms(t)));
 
     // ── Phase: read_state ────────────────────────────────────────────
     let t = Instant::now();
-    let _config = client.market().get_config().await?;
+    let config = client.market().get_config().await?;
     phase_times.push(("read_state", ms(t)));
+
+    // A long of 1 perp: its limit is the most USDC it may cost, the pool
+    // price of one perp plus 5%, and the fee bound is sized for that volume.
+    // Scaled by 1.05 before the shift and rounded up, so the cost limit is
+    // at least one atom however small the price.
+    let scaled = config.pool_price.x96() * U256::from(1_050_000u64);
+    let cost_limit = UsdcAtoms::try_from((scaled + (U256::ONE << 96) - U256::ONE) >> 96)?;
+    let params = ExactOpenTakerParams {
+        margin,
+        perp_delta: PerpDelta::new(1_000_000),
+        amt1_limit: cost_limit,
+    };
 
     // ── Trade iterations ─────────────────────────────────────────────
     let mut trade_times_ms: Vec<f64> = Vec::with_capacity(iterations);
@@ -99,11 +113,9 @@ async fn main() -> Result<()> {
         let t = Instant::now();
         let result = client
             .open_taker(
-                &OpenTakerParams {
-                    margin: 10.0,
-                    perp_delta: 1.0,
-                    amt1_limit: 0,
-                },
+                client.address(),
+                &params,
+                MaxTotalFee::ForVolume(cost_limit),
                 Urgency::Normal,
             )
             .await;

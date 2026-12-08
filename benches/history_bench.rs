@@ -1,4 +1,4 @@
-//! Where a replay's time goes: the scan, the decode and the fold, measured
+//! Where a tape's time goes: the scan, the decode and the fold, measured
 //! apart, so a claim about any of them is a number.
 //!
 //! The tape is synthetic and in memory, served by the history readers' own
@@ -21,17 +21,19 @@ use alloy::rpc::types::Log;
 use alloy::sol_types::SolEvent;
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use perpcity_sdk::constants::Q96;
-use perpcity_sdk::contracts::{Capacity, IBeacon, IPoolManagerState, OpenInterest, Perp};
-use perpcity_sdk::events::{MarketEvent, decode_log};
+use perpcity_sdk::contracts::IPoolManagerState;
+use perpcity_sdk::contracts::v1::{Capacity, IBeacon, OpenInterest, Perp};
+use perpcity_sdk::events::{MarketEvent, V1Event, decode_log};
 use perpcity_sdk::history::test_support::{FakeNode, mined_event_log, timestamp_of};
 use perpcity_sdk::history::{
-    Fold, History, Recording, Replay, Tape, TapeAddresses, TapeEvent, TapeSlice,
+    Fold, History, OwnershipLog, Recording, Tape, TapeAddresses, TapeEvent, TapeSlice,
 };
 
 const PERP: Address = Address::repeat_byte(0xF0);
 const BEACON: Address = Address::repeat_byte(0xBE);
 const POOL_MANAGER: Address = Address::repeat_byte(0x9A);
 const POOL_ID: B256 = B256::repeat_byte(0x77);
+const OWNER: Address = Address::repeat_byte(0x0A);
 
 /// Events per block in the synthetic tape, and the tape's length in events.
 const PER_BLOCK: u64 = 4;
@@ -44,8 +46,8 @@ fn mined<E: SolEvent>(event: &E, address: Address, block: u64, index: u64) -> Lo
 }
 
 /// A market's life in miniature, `EVENTS` logs across three addresses: a
-/// maker open and its liquidity, a print, and the market's totals, over and
-/// over, with the mix a real tape has.
+/// position's owner set and its liquidity, a print, and the market's
+/// totals, over and over, with the mix a real tape has.
 fn synthetic_logs() -> Vec<Log> {
     let mut logs = Vec::with_capacity(EVENTS as usize);
     for n in 0..EVENTS {
@@ -53,8 +55,10 @@ fn synthetic_logs() -> Vec<Log> {
         let index = n % PER_BLOCK;
         let log = match n % 4 {
             0 => mined(
-                &Perp::MakerOpened {
+                &Perp::PositionOwnerUpdated {
                     posId: U256::from(n),
+                    oldOwner: Address::ZERO,
+                    newOwner: OWNER,
                 },
                 PERP,
                 block,
@@ -114,8 +118,12 @@ fn addresses() -> TapeAddresses {
     TapeAddresses {
         perp: PERP,
         beacon: BEACON,
+        beacon_history: Default::default(),
         pool_manager: POOL_MANAGER,
         pool_id: POOL_ID,
+        withdrawal_controller: None,
+        controller_starts: Default::default(),
+        controller_block: None,
     }
 }
 
@@ -142,7 +150,7 @@ fn scan(runtime: &tokio::runtime::Runtime, logs: &[Log]) -> Tape {
     let node = FakeNode::new(logs.to_vec(), u64::MAX);
     let history = History::new(node.provider());
     runtime
-        .block_on(history.market_tape(addresses(), 0, Some(LAST_BLOCK)))
+        .block_on(history.market_tape(&mut addresses(), 0, Some(LAST_BLOCK)))
         .expect("the synthetic tape scans")
 }
 
@@ -172,37 +180,32 @@ fn decode_parallel(logs: &[Log]) -> usize {
 fn fold_noop(tape: &[TapeEvent]) -> u64 {
     tape.iter().fold(0u64, |acc, row| {
         acc + match row.event {
-            MarketEvent::MakerOpened { .. } => 1,
+            MarketEvent::V1(V1Event::PositionOwnerUpdated { .. }) => 1,
             MarketEvent::ModifyLiquidity { .. } => 2,
             MarketEvent::IndexUpdated { .. } => 3,
-            MarketEvent::OpenInterestUpdated { .. } => 4,
-            MarketEvent::CapacityUpdated { .. } => 5,
+            MarketEvent::V1(V1Event::OpenInterestUpdated { .. }) => 4,
+            MarketEvent::V1(V1Event::CapacityUpdated { .. }) => 5,
             _ => 7,
         } + (row.block_number & 1)
     })
 }
 
-/// The market rebuilt from the tape in one pass: the fold the replay
-/// program exists for, with every component fold behind it.
-fn fold_replay(perp: Address, tape: &[TapeEvent]) -> Replay {
-    let mut replay = Replay::from_genesis(perp);
-    for row in tape {
-        replay.apply(row);
-    }
-    replay
+/// Who held which position, folded from the tape in one pass.
+fn fold_custody(tape: &[TapeEvent]) -> OwnershipLog {
+    OwnershipLog::fold(tape)
 }
 
 /// The tape cut into one segment per core at block boundaries, each
 /// folded on its own thread, then combined in order: the monoid law as
-/// wall-clock time. Equal to [`fold_replay`] on every read.
-fn fold_segments(perp: Address, tape: &TapeSlice) -> Replay {
+/// wall-clock time. Equal to [`fold_custody`] on every read.
+fn fold_segments(tape: &TapeSlice) -> OwnershipLog {
     let threads = thread::available_parallelism().map_or(1, |n| n.get());
     thread::scope(|scope| {
         let handles: Vec<_> = tape
             .segments(threads)
-            .map(|segment| scope.spawn(move || Replay::fold(segment)))
+            .map(|segment| scope.spawn(move || OwnershipLog::fold(segment)))
             .collect();
-        let mut whole = Replay::from_genesis(perp);
+        let mut whole = OwnershipLog::default();
         for handle in handles {
             whole.combine(handle.join().unwrap());
         }
@@ -237,16 +240,16 @@ fn bench_history(c: &mut Criterion) {
     group.bench_function(BenchmarkId::new("fold", "no-op match"), |b| {
         b.iter(|| black_box(fold_noop(&tape)))
     });
-    group.bench_function(BenchmarkId::new("fold", "replay, one pass"), |b| {
-        b.iter(|| black_box(fold_replay(PERP, &tape).applied()))
+    group.bench_function(BenchmarkId::new("fold", "custody, one pass"), |b| {
+        b.iter(|| black_box(fold_custody(&tape)))
     });
     group.bench_function(
-        BenchmarkId::new("fold", "replay, one segment per core"),
-        |b| b.iter(|| black_box(fold_segments(PERP, &tape).applied())),
+        BenchmarkId::new("fold", "custody, one segment per core"),
+        |b| b.iter(|| black_box(fold_segments(&tape))),
     );
     assert_eq!(
-        fold_segments(PERP, &tape),
-        fold_replay(PERP, &tape),
+        fold_segments(&tape),
+        fold_custody(&tape),
         "segments combine to the one-pass fold"
     );
 

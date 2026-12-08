@@ -1,9 +1,8 @@
 //! Liquidity sizing and band amounts for PerpCity maker positions.
 //!
 //! These functions help determine how much liquidity to provide across a
-//! tick range, either from a flat USD amount or targeting a specific margin
-//! ratio, and what token amounts a band's liquidity holds at a price
-//! ([`amounts_for_liquidity`]).
+//! tick range from a flat USD amount, and what token amounts a band's
+//! liquidity holds at a price ([`amounts_for_liquidity`]).
 
 use alloy::primitives::U256;
 
@@ -12,7 +11,7 @@ use crate::errors::ValidationError;
 use crate::math::range::{MakerBand, TickRange};
 use crate::math::swap::{amount0_delta, amount1_delta};
 use crate::units::fixed_point::{Rounding, mul_div};
-use crate::units::{LDelta, LUnits, PerpAtoms, PerpDelta, SqrtPrice, UsdcAtoms, UsdcDelta};
+use crate::units::{LDelta, LUnits, PerpAtoms, PerpDelta, Ratio, SqrtPrice, UsdcAtoms, UsdcDelta};
 
 /// Estimate the liquidity needed to deploy `usd_amount` of value across
 /// `range`.
@@ -49,9 +48,11 @@ pub fn estimate_liquidity(range: &TickRange, usd: UsdcAtoms) -> Result<LUnits, V
     LUnits::try_from(numerator / delta)
 }
 
-/// The margin `liquidity` over `range` requires: the inverse of
-/// [`estimate_liquidity`], `L · (√P_hi − √P_lo) / 2^96`, rounded up so
-/// that `estimate_liquidity(margin_for_liquidity(L))` is at least `L`.
+/// The USDC budget [`estimate_liquidity`] sizes `liquidity` over `range`
+/// from: its inverse, `L · (√P_hi − √P_lo) / 2^96`, rounded up so that
+/// `estimate_liquidity(margin_for_liquidity(L))` is at least `L`. A sizing
+/// inverse, not the margin `v1.0.0` requires, which is the maker margin
+/// ratio of the position's value at the mark (`previewPosition`).
 ///
 /// # Errors
 ///
@@ -71,103 +72,6 @@ pub fn margin_for_liquidity(
     UsdcAtoms::try_from(atoms)
 }
 
-/// Calculate the liquidity needed for a maker position given a target margin
-/// ratio.
-///
-/// This uses floating-point math to match the TypeScript SDK logic:
-///
-/// 1. Convert tick bounds and current sqrt price to f64 prices
-/// 2. Compute how much quote token per unit of liquidity the range covers
-/// 3. Derive required liquidity from `margin / (target_ratio × quote_per_liq)`
-///
-/// # Arguments
-///
-/// - `margin`: the margin backing the position
-/// - `range`: Tick range for the position
-/// - `current_sqrt_price`: the pool's current price
-/// - `target_margin_ratio`: Target ratio as a fraction (e.g. `0.1` for 10%)
-///
-/// # Errors
-///
-/// - [`ValidationError::InvalidMargin`] if `margin` is zero
-/// - [`ValidationError::InvalidLeverage`] if `target_margin_ratio` is not in `(0, 1)`
-/// - [`ValidationError::Overflow`] if the result would be non-finite
-pub fn liquidity_for_target_ratio(
-    margin: UsdcAtoms,
-    range: &TickRange,
-    current_sqrt_price: SqrtPrice,
-    target_margin_ratio: f64,
-) -> Result<LUnits, ValidationError> {
-    if target_margin_ratio <= 0.0 || target_margin_ratio >= 1.0 {
-        return Err(ValidationError::InvalidLeverage {
-            reason: format!("target_margin_ratio must be in (0, 1), got {target_margin_ratio}"),
-        });
-    }
-    if margin.is_zero() {
-        return Err(ValidationError::InvalidMargin {
-            reason: "margin must be non-zero".into(),
-        });
-    }
-
-    // Convert sqrtPriceX96 values to f64 for the ratio calculation.
-    let (sqrt_lower, sqrt_upper) = range.sqrt_bounds();
-
-    let q96_f = crate::constants::Q96_U128 as f64;
-
-    let to_f64 = |v: SqrtPrice| -> Result<f64, ValidationError> {
-        u128::try_from(v.x96())
-            .map(|n| n as f64)
-            .map_err(|_| ValidationError::Overflow {
-                context: "sqrtPriceX96 exceeds u128 range".into(),
-            })
-    };
-
-    let sqrt_lower_f = to_f64(sqrt_lower)? / q96_f;
-    let sqrt_upper_f = to_f64(sqrt_upper)? / q96_f;
-    let sqrt_current_f = to_f64(current_sqrt_price)? / q96_f;
-
-    // Quote token amount per unit of liquidity depends on where current price
-    // sits relative to the range.
-    let quote_per_liq = if sqrt_current_f <= sqrt_lower_f {
-        // Current price below range: all tokens are quote.
-        sqrt_upper_f - sqrt_lower_f
-    } else if sqrt_current_f >= sqrt_upper_f {
-        // Current price above range: position is fully in base, no quote.
-        0.0
-    } else {
-        // Current price inside range.
-        sqrt_upper_f - sqrt_current_f
-    };
-
-    if quote_per_liq <= 0.0 {
-        return Err(ValidationError::Overflow {
-            context: "quote_per_liq is zero (price above range)".into(),
-        });
-    }
-
-    // margin = target_margin_ratio × notional_value
-    // notional_value ≈ liquidity × quote_per_liq
-    // => liquidity = margin / (target_margin_ratio × quote_per_liq)
-    let margin_f = margin.atoms() as f64;
-    let liquidity_f = margin_f / (target_margin_ratio * quote_per_liq);
-
-    if !liquidity_f.is_finite() || liquidity_f <= 0.0 {
-        return Err(ValidationError::Overflow {
-            context: format!("computed liquidity is not finite: {liquidity_f}"),
-        });
-    }
-    // A float-to-integer cast saturates rather than wrapping, so without
-    // this a size past the pool's `uint128` would silently become the
-    // largest one — the same failure `estimate_liquidity` refuses.
-    if liquidity_f >= u128::MAX as f64 {
-        return Err(ValidationError::Overflow {
-            context: "liquidity exceeds the uint128 the pool stores".into(),
-        });
-    }
-
-    Ok(LUnits::new(liquidity_f as u128))
-}
-
 /// Uniswap `LiquidityAmounts.getAmountsForLiquidity`: what `liquidity`
 /// holds across the band `[sqrt_price_a, sqrt_price_b]` at `sqrt_price`,
 /// both rounded down.
@@ -179,8 +83,8 @@ pub fn liquidity_for_target_ratio(
 ///
 /// # Examples
 ///
-/// The perps a band holds at a price. It equals the band's long capacity
-/// at that price:
+/// The perps a band holds at a price: its part above the price, the
+/// band's short capacity there:
 ///
 /// ```
 /// use perpcity_sdk::math::liquidity::band_amounts;
@@ -189,7 +93,7 @@ pub fn liquidity_for_target_ratio(
 /// let sqrt_price = SqrtPrice::try_from(Price::try_from(35.0)?)?;
 /// let band = MakerBand::new(TickRange::new(27_090, 38_100)?, LUnits::new(1_757_959));
 /// let (perp, _usdc) = band_amounts(sqrt_price, &band)?;
-/// assert_eq!(perp, band_capacity(sqrt_price, &band)?.long);
+/// assert_eq!(perp, band_capacity(sqrt_price, &band)?.short);
 /// # Ok::<(), perpcity_sdk::ValidationError>(())
 /// ```
 ///
@@ -323,6 +227,60 @@ fn signed_leg(amount: U256, delta: LDelta, what: &str) -> Result<i128, Validatio
     Ok(if delta.units() < 0 { amount } else { -amount })
 }
 
+/// Maximum deposits on a maker add or minimum proceeds on a maker removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MakerLimits {
+    /// Limit on the perp leg.
+    pub amt0_limit: PerpAtoms,
+    /// Limit on the USDC leg.
+    pub amt1_limit: UsdcAtoms,
+}
+
+/// Estimate the maker limits from the pool price and tick at one block.
+/// Adds round the cushioned maximum up. Removals round the minimum down.
+///
+/// # Errors
+/// As [`liquidity_change_delta`]. A slippage ratio of 100% or greater
+/// returns [`ValidationError::InvalidAmount`].
+pub fn maker_limits(
+    sqrt_price: SqrtPrice,
+    tick: i32,
+    range: &TickRange,
+    delta: LDelta,
+    slippage: Ratio,
+) -> Result<MakerLimits, ValidationError> {
+    let scale = Ratio::ONE.e6();
+    let slippage = slippage.e6();
+    if slippage >= scale {
+        return Err(ValidationError::InvalidAmount {
+            text: slippage.to_string(),
+            reason: "maker slippage must be less than 100% in millionths",
+        });
+    }
+
+    let (perp, usdc) = liquidity_change_delta(sqrt_price, tick, range, delta)?;
+    let (factor, rounding) = if delta.units() < 0 {
+        (scale - slippage, Rounding::TowardZero)
+    } else {
+        (scale + slippage, Rounding::Up)
+    };
+    let cushioned = |amount: u128| {
+        let adjusted = mul_div(
+            U256::from(amount),
+            U256::from(factor),
+            U256::from(scale),
+            rounding,
+        )?;
+        u128::try_from(adjusted).map_err(|_| ValidationError::Overflow {
+            context: "maker limit exceeds uint128".into(),
+        })
+    };
+    Ok(MakerLimits {
+        amt0_limit: PerpAtoms::new(cushioned(perp.magnitude().atoms())?),
+        amt1_limit: UsdcAtoms::new(cushioned(usdc.magnitude().atoms())?),
+    })
+}
+
 /// What `band` holds at `sqrt_price`: [`amounts_for_liquidity`] over the
 /// band's own bounds.
 ///
@@ -343,6 +301,26 @@ pub fn band_amounts(
 mod tests {
     use super::*;
     use crate::math::tick::get_tick_at_sqrt_ratio;
+
+    #[test]
+    fn maker_limits_round_both_legs_at_the_w12_maker_price() {
+        let price = SqrtPrice::from_x96(U256::from(560_227_709_747_861_399_187_319_382_274u128));
+        let tick = get_tick_at_sqrt_ratio(price).unwrap();
+        let range = TickRange::new(38_700, 39_540).unwrap();
+        let slippage = Ratio::from_e6(10_000).unwrap();
+        let add = LDelta::new(335_000_000);
+        let remove = LDelta::new(-335_000_000);
+        for (delta, cushion, perp, usd) in [
+            (add, Ratio::ZERO, 979_407, 49_477_350),
+            (add, slippage, 989_202, 49_972_124),
+            (remove, slippage, 969_611, 48_982_575),
+        ] {
+            let limits = maker_limits(price, tick, &range, delta, cushion).unwrap();
+            assert_eq!(limits.amt0_limit.atoms(), perp);
+            assert_eq!(limits.amt1_limit.atoms(), usd);
+        }
+        assert!(maker_limits(price, tick, &range, add, Ratio::ONE).is_err());
+    }
 
     /// The W12 maker open vectors: adding each band at the vector price
     /// books these amounts, rounded up, as the contract's forge scenario,
@@ -518,75 +496,6 @@ mod tests {
         assert!(estimate_liquidity(&range(-100, 100), UsdcAtoms::ZERO).is_err());
     }
 
-    // ── liquidity_for_target_ratio ──────────────────────────────
-
-    #[test]
-    fn target_ratio_basic() {
-        let liq = liquidity_for_target_ratio(
-            usd(1_000_000), // 1 USDC
-            &range(-1000, 1000),
-            one(), // current price = 1.0 (at tick 0)
-            0.1,   // 10% margin ratio
-        )
-        .unwrap();
-        assert!(!liq.is_zero(), "liquidity should be positive");
-    }
-
-    #[test]
-    fn target_ratio_higher_ratio_gives_less_liquidity() {
-        // Higher margin ratio → less leveraged → less liquidity needed for same margin.
-        let low_ratio =
-            liquidity_for_target_ratio(usd(1_000_000), &range(-1000, 1000), one(), 0.05).unwrap();
-        let high_ratio =
-            liquidity_for_target_ratio(usd(1_000_000), &range(-1000, 1000), one(), 0.2).unwrap();
-        assert!(
-            low_ratio > high_ratio,
-            "lower ratio needs more liquidity: low={low_ratio:?}, high={high_ratio:?}"
-        );
-    }
-
-    #[test]
-    fn target_ratio_more_margin_gives_more_liquidity() {
-        let small =
-            liquidity_for_target_ratio(usd(1_000_000), &range(-1000, 1000), one(), 0.1).unwrap();
-        let large =
-            liquidity_for_target_ratio(usd(10_000_000), &range(-1000, 1000), one(), 0.1).unwrap();
-        assert!(
-            large > small,
-            "more margin should give more liquidity: large={large:?}, small={small:?}"
-        );
-    }
-
-    #[test]
-    fn target_ratio_rejects_a_ratio_outside_the_open_unit_interval() {
-        for ratio in [0.0, 1.0, -0.1] {
-            assert!(
-                liquidity_for_target_ratio(usd(1_000_000), &range(-100, 100), one(), ratio)
-                    .is_err(),
-                "ratio {ratio}"
-            );
-        }
-    }
-
-    #[test]
-    fn target_ratio_rejects_zero_margin() {
-        assert!(
-            liquidity_for_target_ratio(UsdcAtoms::ZERO, &range(-100, 100), one(), 0.1).is_err()
-        );
-    }
-
-    /// A size past the `uint128` the pool stores fails rather than becoming
-    /// the largest one: a float-to-integer cast saturates, so the bound has
-    /// to be checked before it.
-    #[test]
-    fn target_ratio_rejects_a_size_past_the_pools_width() {
-        // A vanishingly thin band over an enormous margin: the liquidity per
-        // unit of quote is tiny, so the required liquidity leaves `u128`.
-        let huge = UsdcAtoms::new(u128::MAX / 2);
-        let err = liquidity_for_target_ratio(huge, &range(-30, 30), one(), 1e-6).unwrap_err();
-        assert!(matches!(err, ValidationError::Overflow { .. }), "{err}");
-    }
-
     // ── amounts_for_liquidity ────────────────────────────────────
 
     /// Uniswap's three branches, with the price at each band edge landing
@@ -650,16 +559,5 @@ mod tests {
             amounts_for_liquidity(one(), zero, sb, LUnits::new(1)),
             Err(ValidationError::InvalidPrice { .. })
         ));
-    }
-
-    #[test]
-    fn target_ratio_price_above_range() {
-        // If current price is above the entire range, quote_per_liq = 0 → error.
-        // Tick 2000 is well above the range [-1000, -500].
-        let sqrt_above = get_sqrt_ratio_at_tick(2000).unwrap();
-        assert!(
-            liquidity_for_target_ratio(usd(1_000_000), &range(-1000, -500), sqrt_above, 0.1)
-                .is_err()
-        );
     }
 }

@@ -1,11 +1,12 @@
-//! Input validation errors.
+//! Validation errors: a value refused where it entered.
 //!
-//! Shared across `math`, `convert`, `client/trades`, and `client/queries`
-//! — anywhere user-supplied values are checked before hitting the chain.
+//! The caller's input, checked before anything is sent, and chain data or
+//! a tape that cannot be, refused where it is decoded.
 
 use thiserror::Error;
 
-/// Errors from validating user-supplied parameters.
+/// A value refused where it entered: the caller's input, or chain data
+/// that cannot be.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum ValidationError {
@@ -104,7 +105,9 @@ pub enum ValidationError {
     },
 
     /// Rows that are not a tape: one out of chain order, at a point already
-    /// taken, or disagreeing with its block's hash or timestamp.
+    /// taken, or disagreeing with its block's hash or timestamp; or, to a
+    /// replay, a row the rows before it cannot place, as when the tape
+    /// does not start at the market's first event.
     #[error("invalid tape at block {block} log {log_index}: {reason}")]
     InvalidTape {
         /// The block of the row refused.
@@ -138,44 +141,6 @@ pub enum ValidationError {
         position: i128,
         /// The change that was refused.
         perp_delta: i128,
-    },
-
-    /// A maker adjustment asks to remove more liquidity than the position holds.
-    #[error("maker removal of {requested} exceeds the position's {available} liquidity")]
-    ExcessMakerRemoval {
-        /// Liquidity requested for removal.
-        requested: u128,
-        /// Liquidity held by the position.
-        available: u128,
-    },
-
-    /// A `v1.0.0` maker removal that would leave long open interest above
-    /// the long close depth: the contract reverts it as
-    /// `LongCloseCapacityExceeded`. `interest` is the long open interest
-    /// the contract checks, with the residual the removal converts to a
-    /// taker when that is what exceeds; `last_maker` when the removal takes
-    /// the market's last maker liquidity, which clears both depths.
-    #[error(
-        "maker removal leaves long open interest {interest} above the long close depth (last maker: {last_maker})"
-    )]
-    LongCloseCapacityExceeded {
-        /// The long open interest checked, in perp atoms.
-        interest: u128,
-        /// Whether the removal takes the last maker liquidity.
-        last_maker: bool,
-    },
-
-    /// As [`Self::LongCloseCapacityExceeded`], on the short side: the
-    /// contract reverts it as `ShortCloseCapacityExceeded`. A market's only
-    /// maker with a short residual and no taker open fails here.
-    #[error(
-        "maker removal leaves short open interest {interest} above the short close depth (last maker: {last_maker})"
-    )]
-    ShortCloseCapacityExceeded {
-        /// The short open interest checked, in perp atoms.
-        interest: u128,
-        /// Whether the removal takes the last maker liquidity.
-        last_maker: bool,
     },
 
     /// A configuration value is invalid or missing.

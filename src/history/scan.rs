@@ -28,7 +28,7 @@ use futures_util::stream::{self, Stream, StreamExt, TryStreamExt};
 
 use crate::constants::{LOG_SCAN_INITIAL_SPAN, LOG_SCAN_MAX_SPAN};
 use crate::errors::{ContractError, PerpCityError, Result, ValidationError};
-use crate::transport::fault::is_rate_limit;
+use crate::transport::fault::{is_rate_limit, lacks_block};
 
 /// Concurrent header reads when a provider omits log timestamps.
 const HEADER_READ_CONCURRENCY: usize = 4;
@@ -89,6 +89,33 @@ pub async fn get_logs_chunked<P: Provider>(
         1,
     )
     .await
+}
+
+/// A sparse configuration history over `from..=head`, `from` being where it
+/// can start at the earliest. Try the entire range once; on capped nodes
+/// walk backward only to the market's initialization.
+pub(super) async fn configuration_logs<P: Provider>(
+    provider: &P,
+    filter: &Filter,
+    from: u64,
+    head: u64,
+    widths: &SharedWidths,
+    initialized: impl Fn(&Log) -> bool,
+) -> Result<Vec<Log>> {
+    let from = from.min(head);
+    if let Some(logs) = attempt(provider, filter, from, head, widths).await? {
+        return Ok(logs);
+    }
+    let mut chunks = std::pin::pin!(scan_newest(provider, filter, from, head, widths));
+    let mut newest = Vec::new();
+    while let Some(chunk) = chunks.try_next().await? {
+        let complete = chunk.iter().any(&initialized);
+        newest.push(chunk);
+        if complete {
+            break;
+        }
+    }
+    Ok(newest.into_iter().rev().flatten().collect())
 }
 
 /// Every log in the range, in chain order, with up to `in_flight` window
@@ -203,7 +230,7 @@ async fn attempt<P: Provider>(
             Ok(Some(chunk))
         }
         Err(error) => match classify(&error) {
-            Failure::Range if to > from => {
+            Failure::Range | Failure::Timeout if to > from => {
                 tracing::debug!(from, to, %error, "eth_getLogs range rejected; narrowing");
                 widths.rejected(to - from + 1);
                 Ok(None)
@@ -214,7 +241,7 @@ async fn attempt<P: Provider>(
                 source: error,
             }
             .into()),
-            Failure::Unanswered => Err(error.into()),
+            Failure::Timeout | Failure::Unanswered => Err(error.into()),
         },
     }
 }
@@ -421,8 +448,25 @@ enum Failure {
     Range,
     /// The server refused the request for a reason no range fixes.
     Refused,
+    /// The server timed out: a narrower range may answer in time, and a
+    /// single block may answer on a retry.
+    Timeout,
     /// The server gave no answer, or asked the client to slow down.
     Unanswered,
+}
+
+/// A refused single-block log query cannot be made narrower. Preserve
+/// transport failures so the caller can retry an unanswered read.
+pub(crate) fn single_block_log_error(block: u64, source: TransportError) -> PerpCityError {
+    match classify(&source) {
+        Failure::Timeout | Failure::Unanswered => source.into(),
+        Failure::Refused | Failure::Range => ContractError::LogsRejected {
+            from_block: block,
+            to_block: block,
+            source,
+        }
+        .into(),
+    }
 }
 
 /// Classifies a failed request.
@@ -433,7 +477,25 @@ enum Failure {
 /// method or parse error, or an auth or availability status.
 fn classify(error: &TransportError) -> Failure {
     match error {
-        RpcError::ErrorResp(payload) if is_rate_limit(payload) => Failure::Unanswered,
+        RpcError::ErrorResp(payload) if is_rate_limit(payload) || lacks_block(&payload.message) => {
+            Failure::Unanswered
+        }
+        RpcError::ErrorResp(payload) if payload.code == -32_603 => {
+            let message = payload.message.to_ascii_lowercase();
+            if ["timed out", "timeout"]
+                .iter()
+                .any(|cause| message.contains(cause))
+            {
+                Failure::Timeout
+            } else if ["connection reset", "service unavailable"]
+                .iter()
+                .any(|cause| message.contains(cause))
+            {
+                Failure::Unanswered
+            } else {
+                Failure::Range
+            }
+        }
         RpcError::ErrorResp(payload) if matches!(payload.code, -32_601 | -32_700) => {
             Failure::Refused
         }

@@ -7,7 +7,7 @@ use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
 use alloy::primitives::I256;
 use perpcity_sdk::Ratio;
-use perpcity_sdk::math::position::{entry_price, liquidation_price};
+use perpcity_sdk::math::position::liquidation_price;
 use perpcity_sdk::math::tick::{get_sqrt_ratio_at_tick, price_to_tick, tick_to_price};
 
 // ---------------------------------------------------------------------------
@@ -85,20 +85,6 @@ fn bench_price_to_tick(c: &mut Criterion) {
 // Position math benchmarks
 // ---------------------------------------------------------------------------
 
-fn bench_entry_price(c: &mut Criterion) {
-    let mut group = c.benchmark_group("position_math");
-
-    // Long 1 ETH at $1500
-    let perp_delta = I256::try_from(1_000_000i64).unwrap();
-    let usd_delta = I256::try_from(-1_500_000_000i64).unwrap();
-
-    group.bench_function("entry_price", |b| {
-        b.iter(|| entry_price(black_box(perp_delta), black_box(usd_delta)))
-    });
-
-    group.finish();
-}
-
 fn bench_liquidation_price(c: &mut Criterion) {
     let mut group = c.benchmark_group("position_math");
 
@@ -113,7 +99,7 @@ fn bench_liquidation_price(c: &mut Criterion) {
                 black_box(usd_delta),
                 black_box(100.0),
                 black_box(Ratio::from_e6(25_000).unwrap()),
-                black_box(true),
+                black_box(Ratio::from_e6(10_000).unwrap()),
             )
         })
     });
@@ -129,7 +115,7 @@ fn bench_liquidation_price(c: &mut Criterion) {
                 black_box(usd_delta_short),
                 black_box(100.0),
                 black_box(Ratio::from_e6(25_000).unwrap()),
-                black_box(false),
+                black_box(Ratio::from_e6(10_000).unwrap()),
             )
         })
     });
@@ -158,7 +144,7 @@ fn bench_price_update_hot_path(c: &mut Criterion) {
                 black_box(usd_delta),
                 black_box(100.0),
                 black_box(Ratio::from_e6(25_000).unwrap()),
-                black_box(true),
+                black_box(Ratio::from_e6(10_000).unwrap()),
             )
         })
     });
@@ -171,7 +157,6 @@ criterion_group!(
     bench_get_sqrt_ratio_at_tick,
     bench_tick_to_price,
     bench_price_to_tick,
-    bench_entry_price,
     bench_liquidation_price,
     bench_price_update_hot_path,
 );

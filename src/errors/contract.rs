@@ -3,7 +3,7 @@
 use alloy::primitives::{Address, B256, Bytes, U256};
 use thiserror::Error;
 
-use crate::client::Era;
+use super::PerpCityError;
 
 /// Errors from querying on-chain protocol state.
 #[derive(Error, Debug)]
@@ -56,13 +56,30 @@ pub enum ContractError {
         event: &'static str,
     },
 
-    /// A matching event in a successful receipt has invalid data. Not transient.
+    /// A successful receipt does not read as the chain wrote it: a
+    /// matching event has invalid data, or its payouts name no one
+    /// controller. Not transient: the transaction mined.
     #[error("invalid event in transaction {tx_hash}: {reason}")]
     MinedEventInvalid {
         /// Final transaction hash.
         tx_hash: B256,
-        /// Event decoding or arithmetic failure.
+        /// Event decoding, arithmetic or attribution failure.
         reason: String,
+    },
+
+    /// A mined transaction's payouts are unread: a read of the withdrawal
+    /// controller that served it failed. Not transient: the transaction
+    /// mined and is not to be sent again. `source` says whether reading
+    /// again can succeed;
+    /// [`MarketReader::receipt_emitters`](crate::MarketReader::receipt_emitters)
+    /// reads again.
+    #[error("transaction {tx_hash} mined; its payout controller could not be read")]
+    MinedControllerUnread {
+        /// Final transaction hash.
+        tx_hash: B256,
+        /// The failed read.
+        #[source]
+        source: Box<PerpCityError>,
     },
 
     /// A contract read reverted with fewer than four bytes. Not transient.
@@ -80,7 +97,22 @@ pub enum ContractError {
         reason: String,
     },
 
-    /// A block header the read needed to pin to was not available from the
+    /// The endpoint returned no head block. Transient while the node catches up.
+    #[error("the endpoint returned no head block")]
+    HeadUnavailable,
+
+    /// A live market event was removed or a delivered rotation was missing
+    /// from backfill. Not transient for this feed.
+    /// Recover from canonical history before subscribing again.
+    #[error("market feed invalidated at block {block} ({hash})")]
+    MarketFeedInvalidated {
+        /// Height of the block previously seen by the feed.
+        block: u64,
+        /// Hash of the block previously seen by the feed.
+        hash: B256,
+    },
+
+    /// A numbered block header the read needed to pin to was not available from the
     /// RPC endpoint (e.g. a lagging load-balanced replica). Transient: the
     /// replica catches up.
     #[error("block {number} header unavailable from RPC")]
@@ -114,13 +146,13 @@ pub enum ContractError {
         source: alloy::transports::TransportError,
     },
 
-    /// A raw storage read (`eth_getProof`, `eth_getStorageAt`, `extsload`)
+    /// A raw storage read (`eth_getStorageAt`, `extsload`)
     /// failed or returned an unexpected shape.
     ///
     /// The transport error, when one exists, is preserved as the source
     /// (behind an `Arc` so a single failed read shared by several positions
-    /// keeps its cause on every affected result). Transient when a
-    /// transport source is present, not otherwise.
+    /// keeps its cause on every affected result). Transient when the transport
+    /// failed to deliver an execution answer. A revert or malformed row is permanent.
     #[error("storage read failed: {context}")]
     StorageReadFailed {
         /// What was being read.
@@ -141,26 +173,29 @@ pub enum ContractError {
         served: u64,
     },
 
-    /// The market's pool key names a hook that none of the chain's
-    /// deployments name, so its build is unknown and nothing is read or
-    /// sent on a guessed one. Not transient: the hook is fixed for the
-    /// market's life; the deployments may be missing it.
-    #[error("market {perp} runs an unknown build: its pool hook {hook} is none this chain names")]
+    /// The proxy's implementation at this block differs from the one configured for approval.
+    /// Non-transient for this block and deployment.
+    #[error("market {perp} at block {block} runs implementation {actual}, expected {expected}")]
+    UnexpectedImplementation {
+        /// The market proxy.
+        perp: Address,
+        /// The block whose hash pinned the storage read.
+        block: u64,
+        /// The configured Perp implementation.
+        expected: Address,
+        /// The implementation in the proxy's ERC-1967 slot.
+        actual: Address,
+    },
+
+    /// The market has no matching registration with the configured v1 guard hook.
+    /// Non-transient for this deployment. The guard registers each pool once during market creation.
+    #[error(
+        "market {perp} has no matching registration with the configured v1 guard hook (pool hook {hook})"
+    )]
     UnknownBuild {
         /// The market.
         perp: Address,
         /// The hook its pool key names.
         hook: Address,
-    },
-
-    /// The market's era has no implementation of this call in the SDK yet,
-    /// and another era's call shape is never sent in its place. Not
-    /// transient: the era is fixed for the market's life.
-    #[error("{operation} is not supported on a {era:?} market")]
-    UnsupportedEra {
-        /// The market's era.
-        era: Era,
-        /// The call refused.
-        operation: &'static str,
     },
 }

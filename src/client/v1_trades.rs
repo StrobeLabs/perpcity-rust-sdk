@@ -1,10 +1,13 @@
-//! `v1.0.0` writes with deadlines and parsed receipts, and replacement of
-//! pending writes. Taker writes also carry a fee bound.
+//! The trades: writes with deadlines and parsed receipts, and replacement
+//! of pending writes. Taker writes also carry a fee bound.
 
+mod actions;
 mod maker;
 
+pub use actions::{ExactMoveMakerParams, V1ClaimRelease, V1Collection};
 pub use maker::{V1MakerAdjustment, V1MakerReplacement};
 
+use std::result::Result as StdResult;
 use std::time::Duration;
 
 use alloy::consensus::transaction::SignerRecoverable;
@@ -23,13 +26,12 @@ use crate::contracts::v1::{AdjustTakerParams, OpenTakerParams, Perp};
 use crate::errors::{
     ContractError, NotReplaceableReason, PerpCityError, Result, TransactionError, ValidationError,
 };
-use crate::events::receipt::{V1TradeResult, parse_v1_receipt, parse_v1_receipt_for};
+use crate::events::receipt::{V1Emitters, V1TradeResult, parse_v1_receipt, parse_v1_receipt_for};
 use crate::hft::gas::{GasFees, Urgency, is_out_of_gas};
 use crate::math::swap::MAX_TOTAL_FEE_SLACK;
 use crate::transport::fault::is_rejection;
 use crate::units::{PerpDelta, UsdcAtoms, UsdcDelta};
 
-use super::queries::Era;
 use super::trades::{ExactAdjustTakerParams, ExactOpenTakerParams, check_opening_margin};
 use super::{PerpClient, now_ms};
 
@@ -155,10 +157,7 @@ fn adjust_call(
 /// The contract's reduce-only rule (`Perp._checkReduceOnly`): the change
 /// lies between zero and the delta that closes `position` exactly, so it
 /// neither grows the position nor flips it through zero.
-fn check_reduce_only(
-    position: PerpDelta,
-    perp_delta: PerpDelta,
-) -> std::result::Result<(), ValidationError> {
+fn check_reduce_only(position: PerpDelta, perp_delta: PerpDelta) -> StdResult<(), ValidationError> {
     let closing = closing_delta(position);
     let (lowest, highest) = if closing < I256::ZERO {
         (closing, I256::ZERO)
@@ -190,7 +189,7 @@ fn close_call(
     amt1_limit: Option<UsdcAtoms>,
     max_total_fee: UsdcAtoms,
     deadline: u64,
-) -> std::result::Result<Perp::adjustTakerCall, ValidationError> {
+) -> StdResult<Perp::adjustTakerCall, ValidationError> {
     let perp_delta = PerpDelta::new(i128::try_from(closing_delta(position)).map_err(|_| {
         ValidationError::Overflow {
             context: format!("closing perp delta for position {pos_id} exceeds int128"),
@@ -261,16 +260,16 @@ fn is_clear_refusal(error: &TransportError) -> bool {
     error.as_error_resp().is_some_and(is_rejection)
 }
 
-/// The adjustment `receipt` mined for `pos_id` on `perp`.
+/// The adjustment `receipt` mined for `pos_id` on the market.
 fn taker_adjustment(
     receipt: &TransactionReceipt,
-    perp: Address,
+    emitters: V1Emitters,
     pos_id: U256,
 ) -> Result<V1TakerAdjustment> {
-    match parse_v1_receipt::<Perp::TakerClosed>(receipt, perp, Some(pos_id)) {
+    match parse_v1_receipt::<Perp::TakerClosed>(receipt, emitters, Some(pos_id)) {
         Ok(closed) => Ok(V1TakerAdjustment::Closed(closed)),
         Err(PerpCityError::Contract(ContractError::MinedEventMissing { .. })) => {
-            match parse_v1_receipt::<Perp::TakerAdjusted>(receipt, perp, Some(pos_id)) {
+            match parse_v1_receipt::<Perp::TakerAdjusted>(receipt, emitters, Some(pos_id)) {
                 Ok(adjusted) => Ok(V1TakerAdjustment::Adjusted(adjusted)),
                 Err(PerpCityError::Contract(ContractError::MinedEventMissing {
                     tx_hash, ..
@@ -287,42 +286,42 @@ fn taker_adjustment(
 }
 
 impl PerpClient {
-    /// Open a taker on a `v1.0.0` market, with a deadline
+    /// Open a taker owned by `holder`, with a deadline
     /// [`V1_TRADE_DEADLINE`] after now and the `maxTotalFee` that
-    /// `max_total_fee` names. The market's era is read first; nothing is
-    /// sent to another build.
+    /// `max_total_fee` names. This client pays the margin; only `holder`
+    /// can adjust or close the position.
     ///
-    /// Returns the receipt's `TakerOpened` for this client, the minted id
-    /// and the margin left after the swap's fees.
+    /// Returns the receipt's `TakerOpened` for `holder`, the new id and
+    /// the margin left after the swap's fees.
     ///
     /// # Errors
     ///
-    /// [`ContractError::UnsupportedEra`] for an earlier build and
-    /// [`ContractError::UnknownBuild`] for an unknown one, before anything
-    /// else; a failed era read as [`PerpCityError::Rpc`], transient, when
-    /// the node gave no answer, and as its read error, not transient, when
-    /// the node answered with a revert or a refusal;
     /// [`ValidationError::InvalidMargin`] below the opening minimum;
     /// the send's errors, with the contract's revert decoded at the
-    /// preflight; [`ContractError::MinedEventMissing`] or
+    /// preflight (`ZeroAddress` for a zero `holder`);
+    /// [`ContractError::MinedEventMissing`] or
     /// [`ContractError::MinedEventInvalid`] for a mined receipt without a
-    /// readable event: the trade mined, so do not send it again.
-    pub async fn open_taker_v1(
+    /// readable event, and [`ContractError::MinedControllerUnread`] when
+    /// its payouts' controller cannot be read: the trade mined, so do not
+    /// send it again.
+    pub async fn open_taker(
         &self,
+        holder: Address,
         params: &ExactOpenTakerParams,
         max_total_fee: MaxTotalFee,
         urgency: Urgency,
     ) -> Result<V1TradeResult<Perp::TakerOpened>> {
-        self.require_v1("open_taker_v1").await?;
+        self.served().await?;
         check_opening_margin(params.margin)?;
         let max_total_fee = self.resolve_max_total_fee(max_total_fee).await?;
         let call = open_call(
-            self.address,
+            holder,
             params,
             max_total_fee,
             deadline_after(now_ms() / 1_000),
         );
         tracing::debug!(
+            %holder,
             margin_atoms = params.margin.atoms(),
             perp_delta_atoms = params.perp_delta.atoms(),
             max_total_fee = max_total_fee.atoms(),
@@ -332,39 +331,34 @@ impl PerpClient {
         );
         let receipt = self
             .tx(self.market.perp(), call.abi_encode().into())
-            .with_market_era(Era::V1)
             .with_urgency(urgency)
             .send()
             .await?;
-        parse_v1_receipt_for(&receipt, self.market.perp(), None, Some(self.address))
+        let emitters = self.market.receipt_emitters(&receipt).await?;
+        parse_v1_receipt_for(&receipt, emitters, None, Some(holder))
     }
 
-    /// Adjust a taker on a `v1.0.0` market, with a deadline
+    /// Adjust a taker, with a deadline
     /// [`V1_TRADE_DEADLINE`] after now, the `maxTotalFee` that
     /// `max_total_fee` names, and `reduce_only` on the wire.
     ///
-    /// With `reduce_only`, the position is read first and a change that
-    /// would grow it or flip it through zero is refused before anything is
-    /// sent; the contract checks the same rule again at the block it mines
-    /// in (`ReduceOnlyViolated`). Without it, the contract permits a flip.
+    /// With `reduce_only`, the preflight refuses a change that would grow the
+    /// position or flip it through zero. After a refused preflight, a size
+    /// read supplies the allowed interval when it still explains the refusal.
     ///
     /// # Errors
     ///
-    /// As [`Self::open_taker_v1`]; [`ValidationError::ReduceOnlyViolated`]
-    /// as above; [`ContractError::PositionNotFound`] for a closed id when
-    /// `reduce_only` reads it.
-    pub async fn adjust_taker_v1(
+    /// As [`Self::open_taker`], without the margin minimum;
+    /// [`ValidationError::ReduceOnlyViolated`] as above;
+    /// [`ContractError::PositionNotFound`] for a closed id refused by the reduce-only preflight.
+    pub async fn adjust_taker(
         &self,
         params: &ExactAdjustTakerParams,
         max_total_fee: MaxTotalFee,
         reduce_only: bool,
         urgency: Urgency,
     ) -> Result<V1TakerAdjustment> {
-        self.require_v1("adjust_taker_v1").await?;
-        if reduce_only {
-            let position = self.market.get_position(params.pos_id).await?;
-            check_reduce_only(position.perp, params.perp_delta)?;
-        }
+        self.served().await?;
         let max_total_fee = self.resolve_max_total_fee(max_total_fee).await?;
         let call = adjust_call(
             params,
@@ -372,11 +366,36 @@ impl PerpClient {
             reduce_only,
             deadline_after(now_ms() / 1_000),
         );
-        let receipt = self.send_adjust_taker_v1(call, urgency).await?;
-        taker_adjustment(&receipt, self.market.perp(), params.pos_id)
+        let receipt = match self.send_adjust_taker(call, urgency).await {
+            Err(PerpCityError::Transaction(
+                error @ TransactionError::SimulationReverted { .. },
+            )) if reduce_only => {
+                if error.is_revert::<Perp::PositionDoesNotExist>() {
+                    return Err(ContractError::PositionNotFound {
+                        pos_id: params.pos_id,
+                    }
+                    .into());
+                }
+                // Read the size only to explain a confirmed reduce-only refusal. A later
+                // position change or an unreadable row must preserve the execution answer.
+                if error.is_revert::<Perp::ReduceOnlyViolated>()
+                    && let Ok(position) = self.market.get_position(params.pos_id).await
+                    && let Err(reason) = check_reduce_only(position.perp, params.perp_delta)
+                {
+                    return Err(reason.into());
+                }
+                return Err(error.into());
+            }
+            result => result?,
+        };
+        taker_adjustment(
+            &receipt,
+            self.market.receipt_emitters(&receipt).await?,
+            params.pos_id,
+        )
     }
 
-    /// Close a taker on a `v1.0.0` market: its perp amount read now and
+    /// Close a taker: its perp amount read now and
     /// reversed to the atom, with `reduce_only` set.
     ///
     /// The contract checks the delta against the position at the block the
@@ -389,21 +408,21 @@ impl PerpClient {
     ///
     /// # Errors
     ///
-    /// As [`Self::adjust_taker_v1`]; [`ValidationError::Overflow`] when the
+    /// As [`Self::adjust_taker`]; [`ValidationError::Overflow`] when the
     /// closing delta exceeds the signed 128-bit amount range;
     /// [`TransactionError::SimulationReverted`] with `ReduceOnlyViolated`
     /// at the preflight when the position shrank after the read (a mined
     /// revert is [`TransactionError::Reverted`]);
     /// [`TransactionError::TakerNotClosed`], transient, when the close mined
     /// as an adjustment because the position grew after the read.
-    pub async fn close_taker_v1(
+    pub async fn close_taker(
         &self,
         pos_id: U256,
         amt1_limit: Option<UsdcAtoms>,
         max_total_fee: MaxTotalFee,
         urgency: Urgency,
     ) -> Result<V1TradeResult<Perp::TakerClosed>> {
-        self.require_v1("close_taker_v1").await?;
+        self.served().await?;
         let position = self.market.get_position(pos_id).await?;
         let max_total_fee = self.resolve_max_total_fee(max_total_fee).await?;
         let call = close_call(
@@ -413,8 +432,12 @@ impl PerpClient {
             max_total_fee,
             deadline_after(now_ms() / 1_000),
         )?;
-        let receipt = self.send_adjust_taker_v1(call, urgency).await?;
-        match taker_adjustment(&receipt, self.market.perp(), pos_id)? {
+        let receipt = self.send_adjust_taker(call, urgency).await?;
+        match taker_adjustment(
+            &receipt,
+            self.market.receipt_emitters(&receipt).await?,
+            pos_id,
+        )? {
             V1TakerAdjustment::Closed(closed) => Ok(closed),
             V1TakerAdjustment::Adjusted(adjusted) => Err(TransactionError::TakerNotClosed {
                 tx_hash: adjusted.tx_hash,
@@ -424,7 +447,7 @@ impl PerpClient {
         }
     }
 
-    /// Sign a stuck `v1.0.0` taker trade of this client again: the same
+    /// Sign a stuck taker trade of this client again: the same
     /// nonce, the same call with a new deadline [`V1_TRADE_DEADLINE`] after
     /// now or one second after the original deadline, whichever is later,
     /// with fees at least an eighth higher and a new signature.
@@ -471,7 +494,7 @@ impl PerpClient {
     /// The outcome is final when a transaction at the nonce mined and was
     /// read: `Ok`, and for its receipt [`TransactionError::OutOfGas`],
     /// [`TransactionError::Reverted`] and the parse errors of
-    /// [`Self::open_taker_v1`] and [`Self::adjust_taker_v1`]. Gas was burned
+    /// [`Self::open_taker`] and [`Self::adjust_taker`]. Gas was burned
     /// and nothing else at the nonce can land. Every other error leaves the
     /// outcome open and is
     /// [unconfirmed](crate::PerpCityError::is_unconfirmed), except
@@ -480,38 +503,32 @@ impl PerpClient {
     ///
     /// [`TransactionError::ReplacementUnconfirmed`], carrying the stuck
     /// hash, its nonce, any replacement hash, whether the node rejected it
-    /// and the cause, for a market of another or an unknown build (before
-    /// the look-up, as [`ContractError::UnsupportedEra`] or
-    /// [`ContractError::UnknownBuild`] in `source`), an RPC failure, a
-    /// stale fee cache, a failed preflight or signing, or no receipt before
-    /// the timeout. [`TransactionError::NotReplaceable`] with a
+    /// and the cause, for an RPC failure, a stale fee cache, a failed
+    /// preflight or signing, or no receipt before the timeout. [`TransactionError::NotReplaceable`] with a
     /// [`NotReplaceableReason`] when the stuck transaction is not signed
     /// again. [`TransactionError::ReplacementNonceUsed`] when the account
     /// nonce advanced and no receipt was found for either hash.
-    pub async fn replace_v1_taker(
-        &self,
-        stuck: B256,
-        urgency: Urgency,
-    ) -> Result<V1TakerReplacement> {
+    pub async fn replace_taker(&self, stuck: B256, urgency: Urgency) -> Result<V1TakerReplacement> {
         let (call, receipt) = self
-            .replace_v1_trade("replace_v1_taker", stuck, urgency, replacement_calldata)
+            .replace_trade(stuck, urgency, replacement_calldata)
             .await?;
-        let perp = self.market.perp();
+        let emitters = self.market.receipt_emitters(&receipt).await?;
         match call {
-            StuckCall::Open { holder } => parse_v1_receipt_for(&receipt, perp, None, Some(holder))
-                .map(V1TakerReplacement::Opened),
+            StuckCall::Open { holder } => {
+                parse_v1_receipt_for(&receipt, emitters, None, Some(holder))
+                    .map(V1TakerReplacement::Opened)
+            }
             StuckCall::Adjust { pos_id } => {
-                taker_adjustment(&receipt, perp, pos_id).map(V1TakerReplacement::Adjustment)
+                taker_adjustment(&receipt, emitters, pos_id).map(V1TakerReplacement::Adjustment)
             }
         }
     }
 
-    /// Replace the stuck `v1.0.0` trade `stuck` whose call `decode` reads,
-    /// and return the call with the successful receipt of whichever
+    /// Replace the stuck trade `stuck` whose call `decode` reads, and
+    /// return the call with the successful receipt of whichever
     /// transaction at its nonce mined.
-    async fn replace_v1_trade(
+    async fn replace_trade(
         &self,
-        operation: &'static str,
         stuck: B256,
         urgency: Urgency,
         decode: ReplacementCalldata,
@@ -533,16 +550,9 @@ impl PerpClient {
             }
             .into()
         };
-        match self.market.era().await {
-            Ok(Era::V1) => {}
-            Ok(era) => {
-                return Err(unconfirmed(
-                    None,
-                    ContractError::UnsupportedEra { era, operation }.into(),
-                ));
-            }
-            Err(error) => return Err(unconfirmed(None, error)),
-        }
+        self.served()
+            .await
+            .map_err(|error| unconfirmed(None, error))?;
         let perp = self.market.perp();
         let provider = self.chain().provider();
         let tx = match provider.get_transaction_by_hash(stuck).await {
@@ -702,12 +712,11 @@ impl PerpClient {
         }
     }
 
-    /// Refuse anything but a `v1.0.0` market, after its era read.
-    async fn require_v1(&self, operation: &'static str) -> Result<()> {
-        match self.market.era().await? {
-            Era::V1 => Ok(()),
-            era => Err(ContractError::UnsupportedEra { era, operation }.into()),
-        }
+    /// Refuse a market this crate does not serve, before anything is read
+    /// or sent: a failed identity read is transient when the node gave no
+    /// answer.
+    async fn served(&self) -> Result<()> {
+        self.market.immutables().await.map(drop)
     }
 
     /// The bound `max_total_fee` names, reading the market's rates for a
@@ -724,7 +733,7 @@ impl PerpClient {
     }
 
     /// Sign, send and wait for one `adjustTaker`.
-    async fn send_adjust_taker_v1(
+    async fn send_adjust_taker(
         &self,
         call: Perp::adjustTakerCall,
         urgency: Urgency,
@@ -742,7 +751,6 @@ impl PerpClient {
             "adjusting v1 taker position"
         );
         self.tx(self.market.perp(), call.abi_encode().into())
-            .with_market_era(Era::V1)
             .with_urgency(urgency)
             .send()
             .await
@@ -863,7 +871,6 @@ mod tests {
     use alloy::network::{EthereumWallet, TransactionBuilder};
     use alloy::primitives::{Address, B256, Bytes, I256, U256, keccak256};
     use alloy::providers::RootProvider;
-    use alloy::providers::bindings::IMulticall3 as Multicall;
     use alloy::rpc::client::RpcClient;
     use alloy::rpc::json_rpc::ErrorPayload;
     use alloy::rpc::types::{Log, Transaction, TransactionReceipt, TransactionRequest};
@@ -879,13 +886,10 @@ mod tests {
         open_call, replacement_calldata, replacement_fees,
     };
     use crate::client::market::market_read_error;
-    use crate::client::queries::Era;
     use crate::client::trades::{ExactAdjustTakerParams, ExactOpenTakerParams};
-    use crate::client::{
-        ARBITRUM_CHAIN_ID, ARBITRUM_SEPOLIA_CHAIN_ID, ChainDeployments, PerpClient, mock, now_ms,
-    };
+    use crate::client::{ARBITRUM_SEPOLIA_CHAIN_ID, PerpClient, mock, now_ms};
     use crate::constants::{RECEIPT_POLL_INTERVAL, RECEIPT_TIMEOUT};
-    use crate::contracts::{OpenTakerParams as EarlierOpenTakerParams, Perp as EarlierPerp, v1};
+    use crate::contracts::v1;
     use crate::convert::pack_balance_delta;
     use crate::errors::{
         ContractError, NotReplaceableReason, PerpCityError, RevertClass, TransactionError,
@@ -928,7 +932,6 @@ mod tests {
         let opened = open_call(HOLDER, &open(), UsdcAtoms::new(177_076), NOW + 600);
         let bytes = opened.abi_encode();
         assert_eq!(bytes[..4], v1::Perp::openTakerCall::SELECTOR);
-        assert_ne!(bytes[..4], EarlierPerp::openTakerCall::SELECTOR);
         let decoded = v1::Perp::openTakerCall::abi_decode(&bytes).unwrap().params;
         assert_eq!(decoded.holder, HOLDER);
         assert_eq!(decoded.margin, 10_000_000);
@@ -1082,16 +1085,8 @@ mod tests {
         assert!(renewed.reduceOnly);
         assert_eq!(renewed.perpDelta, stuck.params.perpDelta);
 
-        let earlier = EarlierPerp::openTakerCall {
-            params: EarlierOpenTakerParams {
-                holder: HOLDER,
-                margin: 10_000_000,
-                perpDelta: I256::ONE,
-                amt1Limit: U256::ZERO,
-            },
-        }
-        .abi_encode();
-        assert!(replacement_calldata(&earlier, NOW).is_none());
+        let not_a_trade = v1::Perp::touchCall {}.abi_encode();
+        assert!(replacement_calldata(&not_a_trade, NOW).is_none());
         assert!(replacement_calldata(&[0x1d, 0x92], NOW).is_none());
     }
 
@@ -1116,98 +1111,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_writes_refuse_earlier_and_unknown_builds_before_other_requests() {
-        for (chain, chain_id, other_chain) in [
-            (
-                ChainDeployments::ARBITRUM,
-                ARBITRUM_CHAIN_ID,
-                ChainDeployments::ARBITRUM_SEPOLIA,
-            ),
-            (
-                ChainDeployments::ARBITRUM_SEPOLIA,
-                ARBITRUM_SEPOLIA_CHAIN_ID,
-                ChainDeployments::ARBITRUM,
-            ),
-        ] {
-            for (era, hook) in [
-                (Some(Era::Legacy), Address::ZERO),
-                (Some(Era::Upgradeable), chain.v022_perp_guard_hook),
-                (None, Address::repeat_byte(0xff)),
-                (None, other_chain.v022_perp_guard_hook),
-                (None, other_chain.v1_perp_guard_hook),
-            ] {
-                for operation in [
-                    "open_taker_v1",
-                    "adjust_taker_v1",
-                    "close_taker_v1",
-                    "replace_v1_taker",
-                ] {
-                    let (client, rpc) = mock::client_on(chain, chain_id);
-                    if let Some(era) = era {
-                        rpc.immutables_with_hooks(
-                            era,
-                            chain.v022_perp_guard_hook,
-                            chain.v1_perp_guard_hook,
-                        );
-                    } else {
-                        rpc.call::<EarlierPerp::poolKeyCall>(&mock::pool_key_with_hook(30, hook));
-                    }
-                    let fee = MaxTotalFee::ForVolume(UsdcAtoms::new(1));
-                    let adjust = adjust(-1);
-                    let err = match operation {
-                        "open_taker_v1" => client
-                            .open_taker_v1(&open(), fee, Urgency::Normal)
-                            .await
-                            .unwrap_err(),
-                        "adjust_taker_v1" => client
-                            .adjust_taker_v1(&adjust, fee, true, Urgency::Normal)
-                            .await
-                            .unwrap_err(),
-                        "close_taker_v1" => client
-                            .close_taker_v1(adjust.pos_id, None, fee, Urgency::Normal)
-                            .await
-                            .unwrap_err(),
-                        // The given hash is kept, unresolved, with the
-                        // refusal as the cause.
-                        _ => {
-                            let stuck = B256::repeat_byte(0x5a);
-                            let err = client
-                                .replace_v1_taker(stuck, Urgency::Normal)
-                                .await
-                                .unwrap_err();
-                            assert!(err.is_unconfirmed() && !err.is_transient(), "{err}");
-                            assert_eq!(err.tx_hash(), Some(stuck));
-                            assert_eq!(err.hash_to_replace(), None, "no replacement here");
-                            match err {
-                                PerpCityError::Transaction(
-                                    TransactionError::ReplacementUnconfirmed {
-                                        original,
-                                        nonce: None,
-                                        replacement: None,
-                                        refused: false,
-                                        source: Some(source),
-                                    },
-                                ) if original == stuck => *source,
-                                other => panic!("expected the hash kept: {other}"),
-                            }
-                        }
-                    };
-                    match era {
-                        Some(expected) => assert!(
-                            matches!(err,
-                            PerpCityError::Contract(ContractError::UnsupportedEra { era, operation: named })
-                                if era == expected && named == operation),
-                            "{err}"
-                        ),
-                        None => assert!(
-                            matches!(err,
-                            PerpCityError::Contract(ContractError::UnknownBuild { hook: named, .. })
-                                if named == hook),
-                            "{err}"
-                        ),
-                    }
-                    assert!(rpc.is_drained());
+    async fn replacement_identity_failures_keep_the_original_unconfirmed() {
+        let stuck = B256::repeat_byte(0x5a);
+        let unknown = Address::repeat_byte(0x0e);
+        for maker in [false, true] {
+            for transient in [false, true] {
+                let (client, rpc) = mock::client();
+                if transient {
+                    rpc.node_error(-32_603, "upstream timed out");
+                } else {
+                    rpc.call::<v1::Perp::poolKeyCall>(&mock::pool_key_with_hook(30, unknown));
                 }
+                let error = if maker {
+                    client
+                        .replace_maker(stuck, Urgency::Normal)
+                        .await
+                        .unwrap_err()
+                } else {
+                    client
+                        .replace_taker(stuck, Urgency::Normal)
+                        .await
+                        .unwrap_err()
+                };
+                assert!(error.is_unconfirmed());
+                assert_eq!(error.is_transient(), transient);
+                assert_eq!(error.tx_hash(), Some(stuck));
+                assert_eq!(error.hash_to_replace(), transient.then_some(stuck));
+                let PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
+                    original,
+                    nonce: None,
+                    replacement: None,
+                    refused: false,
+                    source: Some(source),
+                }) = error
+                else {
+                    panic!("expected an unconfirmed replacement");
+                };
+                assert_eq!(original, stuck);
+                if transient {
+                    assert!(matches!(*source, PerpCityError::Rpc(_)));
+                } else {
+                    assert!(matches!(
+                        *source,
+                        PerpCityError::Contract(ContractError::UnknownBuild { hook, .. })
+                            if hook == unknown
+                    ));
+                }
+                assert_eq!(rpc.selectors(), [v1::Perp::poolKeyCall::SELECTOR]);
+                assert!(rpc.is_drained());
             }
         }
     }
@@ -1215,41 +1166,19 @@ mod tests {
     #[tokio::test]
     async fn the_fee_module_and_both_rates_use_one_block_hash() {
         let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
-        rpc.quantity(92);
+        rpc.immutables();
         let hash = rpc.block(92, NOW);
-        rpc.raw(&mock::returns::<EarlierPerp::modulesCall>(&mock::modules()));
-        rpc.aggregate(
-            92,
-            [
-                mock::returns::<v1::IFees::maxSwapFeeCall>(&U256::from(8_600)),
-                mock::returns::<v1::Perp::protocolFeeCall>(&U256::from(100)),
-            ],
-        );
+        rpc.raw(&mock::returns::<v1::Perp::modulesCall>(&mock::modules()));
+        rpc.call::<v1::IFees::maxSwapFeeCall>(&U256::from(8_600));
+        rpc.call::<v1::Perp::protocolFeeCall>(&U256::from(100));
         let rates = client.market().get_taker_fee_rates().await.unwrap();
         assert_eq!(rates.max_swap_fee.e6(), 8_600);
         assert_eq!(rates.protocol_fee.e6(), 100);
-        assert_eq!(rpc.call_blocks()[2..], [BlockId::hash(hash); 2]);
-        let calls = rpc.calls();
-        assert_eq!(calls[2][..4], EarlierPerp::modulesCall::SELECTOR);
-        let batch = Multicall::aggregateCall::abi_decode(&calls[3])
-            .unwrap()
-            .calls;
-        let targets: Vec<_> = batch
-            .iter()
-            .map(|call| (call.target, call.callData[..4].to_vec()))
-            .collect();
-        assert_eq!(
-            targets,
-            [
-                (mock::FEES, v1::IFees::maxSwapFeeCall::SELECTOR.to_vec()),
-                (
-                    client.market().perp(),
-                    v1::Perp::protocolFeeCall::SELECTOR.to_vec()
-                ),
-            ],
-            "the fee module's maxSwapFee and the market's own protocolFee"
-        );
+        assert!(rpc.call_blocks().ends_with(&[BlockId::hash(hash); 3]));
+        assert!(rpc.call_routes().ends_with(&[
+            (Some(client.market().perp()), Some(mock::FEES)),
+            (Some(client.market().perp()), Some(client.market().perp())),
+        ]));
         assert!(rpc.is_drained());
     }
 
@@ -1340,7 +1269,7 @@ mod tests {
         receipt(client, hash, false, gas_used, Vec::new())
     }
 
-    fn receipt(
+    pub(super) fn receipt(
         client: &PerpClient,
         hash: B256,
         status: bool,
@@ -1390,7 +1319,7 @@ mod tests {
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
         let event = opened_event(&client);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -1399,10 +1328,7 @@ mod tests {
         rpc.quantity(STUCK_NONCE + 1);
         rpc.response(&None::<TransactionReceipt>);
         rpc.response(&mined_trade_receipt(&client, hash, &event));
-        let result = client
-            .replace_v1_taker(hash, Urgency::Normal)
-            .await
-            .unwrap();
+        let result = client.replace_taker(hash, Urgency::Normal).await.unwrap();
         let V1TakerReplacement::Opened(opened) = result else {
             panic!("expected the original open: {result:?}");
         };
@@ -1428,17 +1354,14 @@ mod tests {
             margin: 0,
             lastCumlFundingX96: I256::ZERO,
         };
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.fails("execution reverted");
         rpc.fails("execution reverted");
         rpc.quantity(STUCK_NONCE + 1);
         rpc.response(&mined_trade_receipt(&client, hash, &event));
-        let result = client
-            .replace_v1_taker(hash, Urgency::Normal)
-            .await
-            .unwrap();
+        let result = client.replace_taker(hash, Urgency::Normal).await.unwrap();
         let V1TakerReplacement::Adjustment(V1TakerAdjustment::Closed(closed)) = result else {
             panic!("expected the original close: {result:?}");
         };
@@ -1452,7 +1375,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -1462,7 +1385,7 @@ mod tests {
             nothing_settled(&rpc, STUCK_NONCE, 2);
         }
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         assert!(err.is_unconfirmed());
@@ -1485,7 +1408,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -1493,7 +1416,7 @@ mod tests {
         nothing_settled(&rpc, STUCK_NONCE, 2);
         let started = Instant::now();
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         assert!(started.elapsed() < RECEIPT_POLL_INTERVAL);
@@ -1530,7 +1453,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (r1, tx) = pending_trade(&client, stuck_open(&client, NOW + 601).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -1539,10 +1462,7 @@ mod tests {
             nothing_settled(&rpc, STUCK_NONCE + 1, 2);
         }
         let started = tokio::time::Instant::now();
-        let err = client
-            .replace_v1_taker(r1, Urgency::Normal)
-            .await
-            .unwrap_err();
+        let err = client.replace_taker(r1, Urgency::Normal).await.unwrap_err();
         let r2 = err.tx_hash().unwrap();
         assert_ne!(r2, r1);
         assert!(
@@ -1567,33 +1487,27 @@ mod tests {
         assert!(rpc.is_drained());
     }
 
-    /// An RPC failure of the era read or of the stuck transaction's look-up
-    /// keeps the given hash and is transient.
+    /// An RPC failure of the stuck transaction's look-up keeps the given
+    /// hash and is transient.
     #[tokio::test]
-    async fn rpc_failures_before_the_lookup_keep_the_original() {
-        for failing_era in [true, false] {
-            let (client, rpc) = mock::client();
-            let hash = B256::repeat_byte(0x5a);
-            if failing_era {
-                rpc.fails("upstream timeout");
-            } else {
-                rpc.immutables(Era::V1);
-                rpc.fails("upstream timeout");
-            }
-            let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
-                    original, nonce: None, replacement: None, refused: false, source: Some(_),
-                }) if original == hash),
-                "{err}"
-            );
-            assert!(err.is_transient() && err.is_unconfirmed(), "{err}");
-            assert_eq!(err.tx_hash(), Some(hash));
-            assert!(rpc.is_drained());
-        }
+    async fn an_rpc_failure_of_the_lookup_keeps_the_original() {
+        let (client, rpc) = mock::client();
+        let hash = B256::repeat_byte(0x5a);
+        rpc.immutables();
+        rpc.fails("upstream timeout");
+        let err = client
+            .replace_taker(hash, Urgency::Normal)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
+                original, nonce: None, replacement: None, refused: false, source: Some(_),
+            }) if original == hash),
+            "{err}"
+        );
+        assert!(err.is_transient() && err.is_unconfirmed(), "{err}");
+        assert_eq!(err.tx_hash(), Some(hash));
+        assert!(rpc.is_drained());
     }
 
     /// A preflight revert with no original receipt keeps the original's
@@ -1609,7 +1523,7 @@ mod tests {
             client.chain().set_base_fee(100);
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.reverts(&selector);
@@ -1617,7 +1531,7 @@ mod tests {
             rpc.reverts(&selector);
             nothing_settled(&rpc, STUCK_NONCE, 1);
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert!(
@@ -1644,7 +1558,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.reverts(&v1::Perp::MaxAmtExceeded::SELECTOR);
@@ -1653,7 +1567,7 @@ mod tests {
         nothing_settled(&rpc, STUCK_NONCE + 1, 1);
         nothing_settled(&rpc, STUCK_NONCE + 1, 1);
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1675,15 +1589,7 @@ mod tests {
         let (client, _) = mock::client();
         let input = stuck_open(&client, NOW + 600).abi_encode();
         let other = other_signer().address();
-        let earlier = EarlierPerp::openTakerCall {
-            params: EarlierOpenTakerParams {
-                holder: HOLDER,
-                margin: 10_000_000,
-                perpDelta: I256::ONE,
-                amt1Limit: U256::ZERO,
-            },
-        }
-        .abi_encode();
+        let not_a_trade = v1::Perp::touchCall {}.abi_encode();
         let mut type_4 = trade_request(&client, input.clone());
         type_4.authorization_list = Some(Vec::new());
         let legacy = TransactionRequest::default()
@@ -1710,7 +1616,7 @@ mod tests {
                 NotReplaceableReason::OtherMarket,
             ),
             (
-                trade_request(&client, earlier),
+                trade_request(&client, not_a_trade),
                 client.address(),
                 NotReplaceableReason::UnsupportedCall,
             ),
@@ -1734,10 +1640,10 @@ mod tests {
             let (client, rpc) = mock::client();
             client.chain().set_base_fee(100);
             let (hash, tx) = as_seen(&client, request, from, None).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert_eq!(refusal(&err), expected, "{err}");
@@ -1754,10 +1660,10 @@ mod tests {
         }
 
         let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&None::<Transaction>);
         let err = client
-            .replace_v1_taker(B256::repeat_byte(0x5a), Urgency::Normal)
+            .replace_taker(B256::repeat_byte(0x5a), Urgency::Normal)
             .await
             .unwrap_err();
         assert_eq!(refusal(&err), NotReplaceableReason::UnknownToNode);
@@ -1805,10 +1711,10 @@ mod tests {
         ] {
             let (client, rpc) = mock::client();
             client.chain().set_base_fee(100);
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&answer);
             let err = client
-                .replace_v1_taker(asked, Urgency::Normal)
+                .replace_taker(asked, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert_eq!(refusal(&err), expected, "{err}");
@@ -1817,7 +1723,7 @@ mod tests {
             assert_eq!(
                 rpc.calls().len(),
                 2,
-                "{expected}: only the era read's calls"
+                "{expected}: only the pool key and its guard registration"
             );
             assert!(rpc.sent().is_empty(), "{expected}: nothing signed or sent");
             assert!(rpc.is_drained(), "{expected}: nothing after the look-up");
@@ -1852,10 +1758,10 @@ mod tests {
             .lock()
             .unwrap()
             .record_submission(hash.0, prepared, now_ms());
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         assert_eq!(refusal(&err), NotReplaceableReason::InFlight);
@@ -1869,10 +1775,10 @@ mod tests {
     async fn a_stale_fee_cache_refuses_before_the_preflight() {
         let (client, rpc) = mock::client();
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         let PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
@@ -1908,13 +1814,10 @@ mod tests {
         )
         .await;
         let event = opened_event(&client);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.response(&mined_trade_receipt(&client, hash, &event));
-        let result = client
-            .replace_v1_taker(hash, Urgency::Normal)
-            .await
-            .unwrap();
+        let result = client.replace_taker(hash, Urgency::Normal).await.unwrap();
         let V1TakerReplacement::Opened(opened) = result else {
             panic!("expected the mined open: {result:?}");
         };
@@ -1942,11 +1845,11 @@ mod tests {
                 Some(92),
             )
             .await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.response(&failed_receipt(&client, hash, gas_used));
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             let cached = client
@@ -1979,7 +1882,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -1987,7 +1890,7 @@ mod tests {
         rpc.quantity(STUCK_NONCE + 1);
         rpc.response(&failed_receipt(&client, mock::SENT, STUCK_GAS));
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         let winner = rpc.sent()[0];
@@ -2009,7 +1912,7 @@ mod tests {
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
             let event = opened_event(&client);
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.raw(&[]);
@@ -2025,7 +1928,7 @@ mod tests {
             // Poll 2: the replacement's receipt.
             rpc.quantity(STUCK_NONCE + 1);
             rpc.response(&mined_trade_receipt(&client, mock::SENT, &event));
-            let result = client.replace_v1_taker(hash, Urgency::Normal).await;
+            let result = client.replace_taker(hash, Urgency::Normal).await;
             let Ok(V1TakerReplacement::Opened(opened)) = result else {
                 panic!("failing_receipt_read={failing_receipt_read}: {result:?}");
             };
@@ -2052,7 +1955,7 @@ mod tests {
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
             let other = B256::repeat_byte(0x0e);
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.raw(&[]);
@@ -2072,7 +1975,7 @@ mod tests {
             }
             let started = tokio::time::Instant::now();
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert!(
@@ -2106,7 +2009,7 @@ mod tests {
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
             let event = opened_event(&client);
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.raw(&[]);
@@ -2120,7 +2023,7 @@ mod tests {
                 rpc.response(&None::<TransactionReceipt>);
             }
             let started = tokio::time::Instant::now();
-            let result = client.replace_v1_taker(hash, Urgency::Normal).await;
+            let result = client.replace_taker(hash, Urgency::Normal).await;
             assert_eq!(started.elapsed(), RECEIPT_POLL_INTERVAL);
             match result {
                 Ok(V1TakerReplacement::Opened(opened)) if found => {
@@ -2163,7 +2066,7 @@ mod tests {
             client.chain().set_base_fee(100);
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.raw(&[]);
@@ -2172,7 +2075,7 @@ mod tests {
             let event = opened_event(&client);
             rpc.quantity(STUCK_NONCE + 1);
             rpc.response(&mined_trade_receipt(&client, mock::SENT, &event));
-            let result = client.replace_v1_taker(hash, Urgency::Normal).await;
+            let result = client.replace_taker(hash, Urgency::Normal).await;
             let r1 = rpc.sent()[0];
             assert!(
                 matches!(&result, Ok(V1TakerReplacement::Opened(opened)) if opened.tx_hash == r1),
@@ -2200,82 +2103,6 @@ mod tests {
                 data: None,
             });
             assert_eq!(is_clear_refusal(&response), refused, "{answer}");
-        }
-    }
-
-    /// One era-read rule for every `v1.0.0` write: no answer (a dropped
-    /// connection, a timeout or a quota) is transient. An execution revert
-    /// of the pool key is final. A replacement keeps the given hash.
-    #[tokio::test]
-    async fn the_era_read_tells_an_answer_from_no_answer() {
-        let stuck = B256::repeat_byte(0x5a);
-        for (failure, transient) in [
-            ("connection", true),
-            ("upstream timeout", true),
-            ("no backends", true),
-            ("revert", false),
-            ("code 3", false),
-            ("internal error with nested revert", false),
-            ("method not found", true),
-            ("request quota", true),
-        ] {
-            for replacing in [false, true] {
-                let (client, rpc) = mock::client();
-                match failure {
-                    // Nothing queued: the transport fails with no response.
-                    "connection" => {}
-                    "upstream timeout" => rpc.fails("upstream timeout"),
-                    "revert" => rpc.fails("execution reverted"),
-                    "code 3" => rpc.reverts(&[]),
-                    "no backends" => rpc.answers_error(-32_011, "no backends available", None),
-                    "internal error with nested revert" => {
-                        rpc.answers_error(
-                            -32_603,
-                            "internal error",
-                            Some(r#"{"originalError":{"code":3,"data":"0xbcffc83f"}}"#),
-                        );
-                    }
-                    "request quota" => {
-                        rpc.node_error(-32_005, "Exceeded max limit of 100 requests per second");
-                    }
-                    _ => rpc.method_not_found(),
-                }
-                let case = format!("{failure}, replacing={replacing}");
-                let (err, cause) = if replacing {
-                    let err = client
-                        .replace_v1_taker(stuck, Urgency::Normal)
-                        .await
-                        .unwrap_err();
-                    let PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
-                        original,
-                        nonce: None,
-                        source: Some(source),
-                        ..
-                    }) = &err
-                    else {
-                        panic!("{case}: {err}");
-                    };
-                    assert_eq!(*original, stuck);
-                    assert!(err.is_unconfirmed(), "{case}");
-                    assert_eq!(err.hash_to_replace(), Some(stuck), "{case}");
-                    let cause = matches!(source.as_ref(), PerpCityError::Rpc(_));
-                    (err, cause)
-                } else {
-                    let err = client
-                        .open_taker_v1(
-                            &open(),
-                            MaxTotalFee::Exact(UsdcAtoms::new(1)),
-                            Urgency::Normal,
-                        )
-                        .await
-                        .unwrap_err();
-                    let cause = matches!(err, PerpCityError::Rpc(_));
-                    (err, cause)
-                };
-                assert_eq!(err.is_transient(), transient, "{case}: {err}");
-                assert_eq!(cause, transient, "{case}: {err:?}");
-                assert!(rpc.is_drained(), "{case}");
-            }
         }
     }
 
@@ -2473,10 +2300,10 @@ mod tests {
             let (client, rpc) = mock::client();
             client.chain().set_base_fee(100);
             let (hash, tx) = pending_trade(&client, input).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert_eq!(refusal(&err), NotReplaceableReason::UnsupportedCall);
@@ -2495,12 +2322,12 @@ mod tests {
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
         client.wallet = EthereumWallet::from(mock::signer().with_chain_id(Some(1)));
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         let PerpCityError::Transaction(TransactionError::ReplacementUnconfirmed {
@@ -2536,7 +2363,7 @@ mod tests {
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
         let event = opened_event(&client);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -2547,7 +2374,7 @@ mod tests {
         rpc.quantity(STUCK_NONCE + 1);
         rpc.response(&mined_trade_receipt(&client, mock::SENT, &event));
         let started = tokio::time::Instant::now();
-        let result = client.replace_v1_taker(hash, Urgency::Normal).await;
+        let result = client.replace_taker(hash, Urgency::Normal).await;
         let r1 = rpc.sent()[0];
         assert!(
             matches!(&result, Ok(V1TakerReplacement::Opened(opened)) if opened.tx_hash == r1),
@@ -2566,7 +2393,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -2580,7 +2407,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let err = tokio::time::timeout(
             RECEIPT_TIMEOUT * 2,
-            client.replace_v1_taker(hash, Urgency::Normal),
+            client.replace_taker(hash, Urgency::Normal),
         )
         .await
         .expect("the looks after a used nonce end")
@@ -2613,7 +2440,7 @@ mod tests {
             client.chain().set_base_fee(100);
             let (hash, tx) =
                 pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             rpc.block(HEAD, NOW);
             rpc.raw(&[]);
@@ -2631,7 +2458,7 @@ mod tests {
             }
             let started = tokio::time::Instant::now();
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             let r1 = rpc.sent()[0];
@@ -2669,7 +2496,7 @@ mod tests {
         let (client, rpc) = mock::client();
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -2683,7 +2510,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let err = tokio::time::timeout(
             RECEIPT_TIMEOUT * 2,
-            client.replace_v1_taker(hash, Urgency::Normal),
+            client.replace_taker(hash, Urgency::Normal),
         )
         .await
         .expect("the looks after a used nonce end")
@@ -2743,11 +2570,11 @@ mod tests {
                         let call = &params[0];
                         let input = call["input"].as_str().or(call["data"].as_str()).unwrap();
                         let selector = hex::decode(input).unwrap()[..4].to_vec();
-                        if selector == EarlierPerp::poolKeyCall::SELECTOR {
+                        if selector == v1::Perp::poolKeyCall::SELECTOR {
                             let key = mock::pool_key_with_hook(30, mock::V1_HOOK);
-                            hex_result(mock::returns::<EarlierPerp::poolKeyCall>(&key))
-                        } else if selector == v1::Perp::poolIdCall::SELECTOR {
-                            hex_result(mock::returns::<v1::Perp::poolIdCall>(&mock::POOL_ID))
+                            hex_result(mock::returns::<v1::Perp::poolKeyCall>(&key))
+                        } else if selector == v1::PerpGuardHook::perpsCall::SELECTOR {
+                            hex_result(mock::returns::<v1::PerpGuardHook::perpsCall>(&mock::PERP))
                         } else {
                             hex_result(Vec::new())
                         }
@@ -2810,7 +2637,7 @@ mod tests {
                 false,
             )));
             client.chain().set_base_fee(100);
-            let result = client.replace_v1_taker(stuck, Urgency::Normal).await;
+            let result = client.replace_taker(stuck, Urgency::Normal).await;
             let r1 = sent.lock().unwrap()[0];
             assert_eq!(
                 sent.lock().unwrap().as_slice(),
@@ -2852,10 +2679,10 @@ mod tests {
         let mut json = serde_json::to_value(&own).unwrap();
         assert_eq!(json["hash"], serde_json::to_value(own_hash).unwrap());
         json["hash"] = serde_json::to_value(asked).unwrap();
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&json);
         let err = client
-            .replace_v1_taker(asked, Urgency::Normal)
+            .replace_taker(asked, Urgency::Normal)
             .await
             .unwrap_err();
         assert_eq!(refusal(&err), NotReplaceableReason::UnknownToNode, "{err}");
@@ -2902,10 +2729,10 @@ mod tests {
             client.chain().set_base_fee(100);
             let (hash, tx) = as_seen(&client, request, client.address(), block).await;
             assert_eq!(ConsensusTransaction::chain_id(&tx), chain_id);
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2942,10 +2769,10 @@ mod tests {
             client.chain().set_base_fee(100);
             let request = trade_request(&client, input).with_value(U256::from(1));
             let (hash, tx) = as_seen(&client, request, client.address(), block).await;
-            rpc.immutables(Era::V1);
+            rpc.immutables();
             rpc.response(&tx);
             let err = client
-                .replace_v1_taker(hash, Urgency::Normal)
+                .replace_taker(hash, Urgency::Normal)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -2969,7 +2796,7 @@ mod tests {
         client.chain().set_base_fee(100);
         let (hash, tx) = pending_trade(&client, stuck_open(&client, NOW + 600).abi_encode()).await;
         let other = B256::repeat_byte(0x0e);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.block(HEAD, NOW);
         rpc.raw(&[]);
@@ -2979,7 +2806,7 @@ mod tests {
         rpc.response(&None::<TransactionReceipt>);
         let started = tokio::time::Instant::now();
         let err = client
-            .replace_v1_taker(hash, Urgency::Normal)
+            .replace_taker(hash, Urgency::Normal)
             .await
             .unwrap_err();
         assert!(
@@ -3011,7 +2838,7 @@ mod tests {
         )
         .await;
         let event = opened_event(&client);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.response(&tx);
         rpc.foreign_receipt(&mined_trade_receipt(
             &client,
@@ -3020,7 +2847,7 @@ mod tests {
         ));
         rpc.response(&mined_trade_receipt(&client, hash, &event));
         let started = tokio::time::Instant::now();
-        let result = client.replace_v1_taker(hash, Urgency::Normal).await;
+        let result = client.replace_taker(hash, Urgency::Normal).await;
         assert!(
             matches!(&result, Ok(V1TakerReplacement::Opened(opened)) if opened.tx_hash == hash),
             "{result:?}"
@@ -3046,7 +2873,7 @@ mod tests {
     async fn a_close_delta_outside_int128_is_refused() {
         let (client, rpc) = mock::client();
         let pos_id = U256::from(2);
-        rpc.immutables(Era::V1);
+        rpc.immutables();
         rpc.aggregate3(vec![
             mock::ok_row(mock::returns::<v1::Perp::positionsCall>(&v1::Position {
                 delta: pack_balance_delta(i128::MIN, 1),
@@ -3058,7 +2885,7 @@ mod tests {
             )),
         ]);
         let err = client
-            .close_taker_v1(
+            .close_taker(
                 pos_id,
                 None,
                 MaxTotalFee::Exact(UsdcAtoms::new(1)),
@@ -3079,7 +2906,16 @@ mod tests {
     #[tokio::test]
     async fn a_reduce_only_flip_is_refused_before_the_send() {
         let (client, rpc) = mock::client();
-        rpc.immutables(Era::V1);
+        client.chain().set_base_fee(100);
+        client.gas_limit_cache.lock().unwrap().put(
+            v1::Perp::adjustTakerCall::SELECTOR,
+            750_000,
+            now_ms(),
+        );
+        rpc.immutables();
+        rpc.block(HEAD, NOW);
+        rpc.reverts(&v1::Perp::ReduceOnlyViolated::SELECTOR);
+        rpc.reverts(&v1::Perp::ReduceOnlyViolated::SELECTOR);
         // `get_position` on v1: the row and `positionOwner` in one batch.
         rpc.aggregate3(vec![
             mock::ok_row(mock::returns::<v1::Perp::positionsCall>(&v1::Position {
@@ -3092,9 +2928,9 @@ mod tests {
             )),
         ]);
         let err = client
-            .adjust_taker_v1(
+            .adjust_taker(
                 &adjust(-800_000),
-                MaxTotalFee::ForVolume(UsdcAtoms::new(40_000_000)),
+                MaxTotalFee::Exact(UsdcAtoms::new(40_000)),
                 true,
                 Urgency::Normal,
             )
@@ -3111,6 +2947,6 @@ mod tests {
             "{err}"
         );
         assert!(!err.is_transient());
-        assert!(rpc.is_drained(), "no fee read, no estimate, no send");
+        assert!(rpc.is_drained(), "the refused change was never broadcast");
     }
 }

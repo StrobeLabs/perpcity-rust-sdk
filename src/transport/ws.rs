@@ -30,12 +30,15 @@
 //! # }
 //! ```
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use alloy::primitives::B256;
 use alloy::providers::{Provider, RootProvider};
+use alloy::pubsub::SubscriptionStream;
 use alloy::rpc::types::{Filter, Header, Log};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_stream::StreamExt;
 
 /// Configuration for WebSocket reconnection behavior.
@@ -62,6 +65,81 @@ impl Default for ReconnectConfig {
     }
 }
 
+/// Alloy shares subscriptions with identical filters on a connection. Hold
+/// a reference per listener so replacing one feed leaves its peers running.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogFilters(Arc<Mutex<HashMap<Filter, Listeners>>>);
+
+#[derive(Debug, Default)]
+struct Listeners {
+    establish: Arc<AsyncMutex<()>>,
+    count: usize,
+    id: Option<B256>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LogLease {
+    filters: LogFilters,
+    filter: Filter,
+    provider: RootProvider,
+}
+
+impl LogFilters {
+    pub(crate) async fn listen(
+        &self,
+        provider: &RootProvider,
+        filter: Filter,
+    ) -> crate::Result<(LogLease, SubscriptionStream<Log>)> {
+        let establish = {
+            let mut active = self.0.lock().unwrap();
+            let entry = active.entry(filter.clone()).or_default();
+            entry.count += 1;
+            Arc::clone(&entry.establish)
+        };
+        let lease = LogLease {
+            filters: self.clone(),
+            filter,
+            provider: provider.clone(),
+        };
+        // An identical listener can arrive before eth_subscribe answers. Wait
+        // only for establishment of this filter; unrelated filters can connect.
+        let _establish = establish.lock().await;
+        let known = self
+            .0
+            .lock()
+            .unwrap()
+            .get(&lease.filter)
+            .expect("held subscription")
+            .id;
+        let subscription = if let Some(id) = known {
+            provider.get_subscription(id).await?
+        } else {
+            provider.subscribe_logs(&lease.filter).await?
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .get_mut(&lease.filter)
+            .expect("held subscription")
+            .id = Some(*subscription.local_id());
+        Ok((lease, subscription.into_stream()))
+    }
+}
+
+impl Drop for LogLease {
+    fn drop(&mut self) {
+        let mut active = self.filters.0.lock().unwrap();
+        let entry = active.get_mut(&self.filter).expect("held subscription");
+        entry.count -= 1;
+        if entry.count == 0 {
+            if let Some(id) = entry.id {
+                let _ = self.provider.unsubscribe(id);
+            }
+            active.remove(&self.filter);
+        }
+    }
+}
+
 /// WebSocket subscription manager.
 ///
 /// Wraps an Alloy WebSocket-backed provider with auto-reconnect.
@@ -75,6 +153,7 @@ pub struct WsManager {
     /// The underlying provider. Uses `RootProvider` (Ethereum network, no fillers)
     /// created via `ProviderBuilder::new().connect_ws(...)`.
     provider: Arc<RootProvider>,
+    pub(crate) filters: LogFilters,
 }
 
 impl std::fmt::Debug for WsManager {
@@ -109,6 +188,7 @@ impl WsManager {
             label,
             config,
             provider: Arc::new(provider),
+            filters: LogFilters::default(),
         })
     }
 
@@ -155,32 +235,18 @@ impl WsManager {
     /// Returns a channel receiver that yields log entries.
     pub async fn subscribe_logs(&self, filter: Filter) -> crate::Result<mpsc::Receiver<Log>> {
         let (tx, rx) = mpsc::channel(256);
-        let provider = Arc::clone(&self.provider);
-        let url = self.url.clone();
-        let label = self.label.clone();
-
-        tracing::debug!(endpoint = %label, "subscribing to logs");
-
+        let (lease, mut stream) = self.filters.listen(&self.provider, filter).await?;
         tokio::spawn(async move {
-            let sub = match provider.subscribe_logs(&filter).await {
-                Ok(sub) => sub,
-                Err(e) => {
-                    tracing::warn!(
-                        endpoint = %label,
-                        error = %super::redact::redact_in(&e.to_string(), &url),
-                        "log subscription failed"
-                    );
-                    return;
-                }
-            };
-            tracing::debug!(endpoint = %label, "log subscription established");
-            let mut stream = sub.into_stream();
-            while let Some(log) = stream.next().await {
-                if tx.send(log).await.is_err() {
-                    break;
+            let _lease = lease;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    next = stream.next() => {
+                        let Some(log) = next else { break };
+                        if tx.send(log).await.is_err() { break; }
+                    }
                 }
             }
-            tracing::debug!(endpoint = %label, "log subscription ended");
         });
 
         Ok(rx)

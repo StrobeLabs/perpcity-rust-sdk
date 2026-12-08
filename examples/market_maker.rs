@@ -1,14 +1,12 @@
 //! Maker (LP) position with tick range on PerpCity.
 //!
-//! ** note that we can't actually execute the full lifecycle at the moment
-//! because makers are subject to a 7-day lockup.
-//!
 //! Demonstrates the maker flow:
 //! 1. Query the current pool price and market config
 //! 2. Calculate a price range centered around it
 //! 3. Estimate liquidity for the desired margin and range
 //! 4. Open a maker position
 //! 5. Read the raw position state
+//! 6. Close it
 //!
 //! Maker positions provide liquidity in a price range (like Uniswap V3 LP).
 //! They earn LP fees from taker trades that cross through their range, but
@@ -29,14 +27,16 @@
 use std::env;
 use std::time::Duration;
 
+use alloy::primitives::utils::{ParseUnits, Unit};
 use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
 
 use perpcity_sdk::math::liquidity::estimate_liquidity;
 use perpcity_sdk::math::tick::{align_tick_down, align_tick_up, price_to_tick};
 use perpcity_sdk::{
-    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, ChainDeployments, ChainReader, HftTransport,
-    OpenMakerParams, PerpClient, TickRange, TransportConfig, Urgency, UsdcAtoms,
+    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, ChainDeployments, ChainReader,
+    ExactOpenMakerParams, HftTransport, PerpAtoms, PerpClient, Price, TickRange, TransportConfig,
+    Urgency, UsdcAtoms,
 };
 
 /// How far above/below the current price to set the range, as a fraction.
@@ -110,7 +110,10 @@ async fn main() -> perpcity_sdk::Result<()> {
     println!("\n=== Market State ===");
     println!("  Pool price:   {pool_price:.6}");
     println!("  Tick spacing: {tick_spacing}");
-    println!("  LP fee:       {:?}", config.fees.lp_fee);
+    println!(
+        "  Maximum swap fee: {:.4}%",
+        config.fees.max_swap_fee.fraction() * 100.0
+    );
     println!("  Wallet USDC:  {balance:.2}");
 
     // ── Calculate tick range ────────────────────────────────────────
@@ -140,10 +143,9 @@ async fn main() -> perpcity_sdk::Result<()> {
     // Convert margin to 6-decimal scaled value for the liquidity formula.
     // The depth the pool can hold, or an error: a size past `uint128` is one
     // no pool could store, so there is nothing sensible to clamp it to.
-    let liquidity = estimate_liquidity(
-        &TickRange::new(tick_lower, tick_upper)?,
-        UsdcAtoms::try_from(MARGIN_USDC)?,
-    )?;
+    let range = TickRange::new(tick_lower, tick_upper)?;
+    let margin = UsdcAtoms::try_from(MARGIN_USDC)?;
+    let liquidity = estimate_liquidity(&range, margin)?;
 
     println!("\n=== Liquidity Estimate ===");
     println!("  Margin:       {MARGIN_USDC:.2} USDC");
@@ -152,26 +154,42 @@ async fn main() -> perpcity_sdk::Result<()> {
     // ── Open maker position ─────────────────────────────────────────
     println!("\nOpening maker position...");
 
-    let params = OpenMakerParams {
-        margin: MARGIN_USDC,
-        price_lower,
-        price_upper,
+    let params = ExactOpenMakerParams {
+        margin,
+        range,
         liquidity,
-        max_amt0_in: u128::MAX, // no slippage limit on token0
-        max_amt1_in: u128::MAX, // no slippage limit on token1
+        max_amt0_in: PerpAtoms::new(u128::MAX), // no limit on the perp paid in
+        max_amt1_in: UsdcAtoms::new(u128::MAX), // no limit on the USDC paid in
     };
 
-    let position_id = client.open_maker(&params, Urgency::Normal).await?.pos_id;
-    println!("Maker position opened! NFT ID: {position_id}");
+    let position_id = client
+        .open_maker(client.address(), &params, Urgency::Normal)
+        .await?
+        .pos_id;
+    println!("Maker position opened! id: {position_id}");
 
     // ── Read position state ─────────────────────────────────────────
-    // The row's two legs and its margin are exact atoms, printed as decimals.
-    // Price-impact / live PnL details deferred to the quoting stage — see issue #56.
-    let pos = client.market().get_position(position_id).await?;
-    println!("\n=== Position Details ===");
-    println!("  Margin (USDC):  {}", pos.margin);
-    println!("  Perp leg:       {}", pos.perp);
-    println!("  USD leg:        {}", pos.usd);
+    let state = client.market().state_at_head().await?;
+    if let Some(preview) = state.preview_position(position_id).await? {
+        println!("\n=== Position {position_id} ===");
+        println!(
+            "  Mark (USDC):           {}",
+            Price::from_x96(preview.markPrice)
+        );
+        println!(
+            "  Settled margin (USDC): {}",
+            ParseUnits::from(preview.settledMargin).format_units(Unit::MWEI)
+        );
+        println!(
+            "  Equity (USDC):         {}",
+            ParseUnits::from(preview.equity).format_units(Unit::MWEI)
+        );
+        println!(
+            "  Unrealized PnL (USDC): {}",
+            ParseUnits::from(preview.unrealizedPnl).format_units(Unit::MWEI)
+        );
+        println!("  Liquidatable:          {}", preview.liquidatable);
+    }
 
     // ── Simulated monitoring loop ───────────────────────────────────
     //
@@ -186,8 +204,9 @@ async fn main() -> perpcity_sdk::Result<()> {
         println!("  [{i}/5] pool price={pool_price:.6}");
     }
 
-    println!(
-        "\nDone. Note: this maker position is subject to a 7-day lockup before it can be closed."
-    );
+    // ── Close the position ──────────────────────────────────────────
+    client.chain().refresh_gas().await?;
+    let exit = client.close_maker(position_id, Urgency::Normal).await?;
+    println!("\nClosed: {exit:?}");
     Ok(())
 }

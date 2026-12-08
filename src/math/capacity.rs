@@ -1,63 +1,65 @@
 //! Taker capacity: how much open interest maker liquidity can back.
 //!
 //! A maker band's capacity is the perp amount its liquidity spans on each
-//! side of the pool price, as the deployed `PerpLogic.calcCapacity`
-//! computes it:
+//! side of the pool price, as the deployed `PerpLogic.calcCapacityX64`
+//! computes it, scaled by 2^64:
 //!
 //! ```solidity
 //! if (sqrtAmmPrice <= sqrtPriceLower) {
-//!     cap.long = getAmount0ForLiquidity(sqrtPriceLower, sqrtPriceUpper, liquidity);
+//!     longX64 = getAmount0X64(sqrtPriceLower, sqrtPriceUpper, liquidity);
 //! } else if (sqrtAmmPrice < sqrtPriceUpper) {
-//!     cap.long = getAmount0ForLiquidity(sqrtAmmPrice, sqrtPriceUpper, liquidity);
-//!     cap.short = getAmount0ForLiquidity(sqrtPriceLower, sqrtAmmPrice, liquidity);
+//!     longX64 = getAmount0X64(sqrtAmmPrice, sqrtPriceUpper, liquidity);
+//!     shortX64 = getAmount0X64(sqrtPriceLower, sqrtAmmPrice, liquidity);
 //! } else {
-//!     cap.short = getAmount0ForLiquidity(sqrtPriceLower, sqrtPriceUpper, liquidity);
+//!     shortX64 = getAmount0X64(sqrtPriceLower, sqrtPriceUpper, liquidity);
 //! }
 //! ```
 //!
-//! The part of the band above the price backs longs and the part below
-//! backs shorts, both in 6-decimal perp atoms, the unit of open interest.
+//! The contract maps the two legs crosswise (`updatePhysicalCapacity`):
+//! `shortX64`, the room below the price, backs long closes, and `longX64`,
+//! the inventory above it, backs short closes. A [`Capacity`] keys each leg
+//! by the side it backs, as `capacity()` and `physicalCloseCapacity()` do,
+//! so a band's `long` is its part below the price and its `short` its part
+//! above, both in 6-decimal perp atoms, the unit of open interest.
+//! [`band_capacity_x64`] keeps the 64 fractional bits; [`band_capacity`]
+//! shifts them off, V4's floored whole-atom amount, which an add must keep
+//! nonzero on one side (`ZeroCapacity`) and within `uint128`.
 //!
-//! The price is the pool price at the moment the liquidity changes. The
-//! contract stores each band's capacity at that moment and never
-//! re-evaluates it as the price moves: the market's `capacity()` is the
-//! running sum of those snapshots. Removing liquidity subtracts the
-//! capacity of the removed liquidity at the price of the removal, so the
-//! market total can drift from the sum of the live bands' stored
-//! `makerDetails(id).capacity`.
+//! The price is the pool price at the moment the liquidity changes: a band
+//! adds its capacity at that price to the physical close depth, and its
+//! removal subtracts the removed liquidity's capacity at the removal's
+//! price.
 //!
-//! On the two earlier builds a taker trade or a liquidity removal that
-//! would leave a side's open interest above its capacity reverts with
-//! `LongUtilizationExceeded` / `ShortUtilizationExceeded`. [`MarketCapacity`]
-//! holds both totals and derives each side's headroom and utilization.
-//!
-//! On `v1.0.0` `capacity()` keeps its shape and loses that role: it is the
-//! utilization band, the backing the fees module prices utilization from,
-//! and it gates nothing. It can fall to zero after the index moves, and
-//! open interest can then exceed it. What gates a `v1.0.0` trade is the
-//! physical close capacity, `physicalCloseCapacity()`: the depth the whole
-//! book holds for each side's closes, which every swap rotates (a buy
-//! takes short-close depth and gives long-close depth). [`MarketCapacity`]
-//! carries it there as [`MarketCapacity::close_capacity`].
+//! `capacity()` is the utilization band, the backing the fees module
+//! prices utilization from, and it gates nothing: it can fall to zero
+//! after the index moves, and open interest can then exceed it.
+//! [`MarketCapacity`] holds both totals and derives each side's
+//! utilization. What gates a trade is the physical close capacity,
+//! `physicalCloseCapacity()`: the depth the whole book holds for each
+//! side's closes, which every swap rotates (a buy takes short-close depth
+//! and gives long-close depth). [`MarketCapacity`] carries it as
+//! [`MarketCapacity::close_capacity`].
 
 use alloy::primitives::{U256, U512};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{Q96, SCALE_1E6};
-use crate::contracts;
+use crate::contracts::v1;
 use crate::errors::ValidationError;
 use crate::math::BlockContext;
 use crate::math::range::{MakerBand, TickRange};
 use crate::math::swap::amount0_delta;
 use crate::units::fixed_point::{Rounding, mul_div};
-use crate::units::{LUnits, PerSide, PerpAtoms, PerpDelta, Side, SqrtPrice};
+use crate::units::{LUnits, PerSide, PerpAtoms, Side, SqrtPrice};
 
 /// Taker capacity per side, as the contract's `Capacity` struct holds it:
-/// the open interest each side can hold against a band or the market.
+/// the open interest each side can hold against a band or the market. A
+/// band's legs are keyed by the side they back, not by `calcCapacityX64`'s
+/// names (see the module docs).
 pub type Capacity = PerSide<PerpAtoms>;
 
-impl From<contracts::Capacity> for Capacity {
-    fn from(cap: contracts::Capacity) -> Self {
+impl From<v1::Capacity> for Capacity {
+    fn from(cap: v1::Capacity) -> Self {
         Self::new(PerpAtoms::new(cap.long), PerpAtoms::new(cap.short))
     }
 }
@@ -68,28 +70,22 @@ impl From<contracts::Capacity> for Capacity {
 pub struct MarketCapacity {
     /// The block every total was read at.
     pub block: BlockContext,
-    /// `capacity()`: on the earlier builds the sum of every band's
-    /// capacity snapshot; on `v1.0.0` the utilization band.
+    /// `capacity()`: the strict-band capacity utilization is priced from.
+    /// It gates nothing.
     pub capacity: Capacity,
     /// `openInterest()`: the draw on it.
     pub open_interest: PerSide<PerpAtoms>,
-    /// `physicalCloseCapacity()` on a `v1.0.0` market: each side's close
-    /// depth, in whole perp atoms, a long close's on the long side. `None`
-    /// on the earlier builds, which have no such view and gate on
-    /// [`Self::capacity`]; so `Some` exactly when the market is `v1.0.0`,
-    /// and the utilization rule follows it.
-    pub close_capacity: Option<Capacity>,
+    /// `physicalCloseCapacity()`: each side's close depth, in whole perp
+    /// atoms, a long close's on the long side. What a trade is checked
+    /// against.
+    pub close_capacity: Capacity,
 }
 
 impl MarketCapacity {
-    /// Open interest `side` can still add before a trade on an earlier
-    /// build reverts with `LongUtilizationExceeded` /
-    /// `ShortUtilizationExceeded`. The contract reverts only when open
-    /// interest exceeds capacity, so a trade can fill the headroom exactly.
-    ///
-    /// On `v1.0.0` the band gates nothing, so this is the band's slack and
-    /// no limit; a trade's limit there is the close depth in
-    /// [`Self::close_capacity`] with the side rule the swap applies to it.
+    /// The strict band's slack on `side`: capacity less open interest. No
+    /// limit on a trade, since the band gates nothing; a trade's limit is
+    /// the close depth in [`Self::close_capacity`] with the side rule the
+    /// swap applies to it ([`Self::physical_headroom`]).
     pub fn headroom(&self, side: Side) -> PerpAtoms {
         self.capacity
             .on(side)
@@ -98,13 +94,11 @@ impl MarketCapacity {
 
     /// Additional open interest a buy (Long) or sell (Short) can add
     /// against physical depth. A buy consumes short-close depth.
-    pub fn physical_headroom(&self, direction: Side) -> Option<PerpAtoms> {
+    pub fn physical_headroom(&self, direction: Side) -> PerpAtoms {
         let side = direction.opposite();
-        Some(
-            self.close_capacity?
-                .on(side)
-                .saturating_sub(*self.open_interest.on(side)),
-        )
+        self.close_capacity
+            .on(side)
+            .saturating_sub(*self.open_interest.on(side))
     }
 
     /// Whether the proposed post-change interest fits both post-change depths.
@@ -150,7 +144,7 @@ impl MarketCapacity {
         )
     }
 
-    /// Subtract the removed band's X64 contribution from the opposite close
+    /// Subtract the removed band's X64 contribution from each side's close
     /// depth before rounding down. The last removal clears both depths.
     ///
     /// `interest` is the open interest after the removal, including a
@@ -171,98 +165,24 @@ impl MarketCapacity {
         if last {
             return interest == Capacity::default();
         }
-        let long = depth_x64.long.saturating_sub(band_x64.short) >> 64;
-        let short = depth_x64.short.saturating_sub(band_x64.long) >> 64;
+        let long = depth_x64.long.saturating_sub(band_x64.long) >> 64;
+        let short = depth_x64.short.saturating_sub(band_x64.short) >> 64;
         U256::from(interest.long.atoms()) <= long && U256::from(interest.short.atoms()) <= short
     }
 
-    /// The side whose close depth a maker removal exceeds, as the contract
-    /// finds it: the open interest at the removal first, then, when the
-    /// removal takes all of the position's liquidity, with the `residual`
-    /// it converts to a taker added on its side (`PerpMakerLogic.sol:226`);
-    /// long before short in each check. The side and the interest checked
-    /// there, or `None` when the removal fits. Each
-    /// check is [`Self::fits_maker_removal`] on one side's interest, with
-    /// its `depth_x64`, `band_x64` and `last`.
-    ///
-    /// `residual` is zero for a partial removal.
-    pub(crate) fn maker_removal_refusal(
-        open_interest: PerSide<PerpAtoms>,
-        residual: PerpDelta,
-        depth_x64: PerSide<U256>,
-        band_x64: PerSide<U256>,
-        last: bool,
-    ) -> Result<Option<(Side, PerpAtoms)>, ValidationError> {
-        let exceeds = |side, amount| {
-            let mut interest = Capacity::default();
-            *interest.on_mut(side) = amount;
-            !Self::fits_maker_removal(interest, depth_x64, band_x64, last)
-        };
-        for side in Side::BOTH {
-            let amount = *open_interest.on(side);
-            if exceeds(side, amount) {
-                return Ok(Some((side, amount)));
-            }
-        }
-        let Some(side) = residual.side() else {
-            return Ok(None);
-        };
-        let total = open_interest
-            .on(side)
-            .atoms()
-            .checked_add(residual.magnitude().atoms())
-            .ok_or_else(|| ValidationError::Overflow {
-                context: "maker conversion open interest exceeds uint128".into(),
-            })?;
-        let total = PerpAtoms::new(total);
-        Ok(exceeds(side, total).then_some((side, total)))
-    }
-
-    /// Utilization on one side as the Perp passes it to the fees module:
-    /// `openInterest * 1e6 / capacity`, rounded down.
-    ///
-    /// On the earlier builds, `None` when the side has no capacity, where
-    /// the contract passes `type(uint24).max` instead of a ratio; chain
-    /// state is at most [`SCALE_1E6`] (100%), since the contract reverts
-    /// any change that leaves open interest above capacity, and a
-    /// hand-built value above `u32::MAX` saturates.
-    ///
-    /// On `v1.0.0` (`PerpLogic._utilization`) always `Some`: a side with
-    /// no capacity is at [`SCALE_1E6`], and the ratio is capped there,
+    /// Utilization on one side as the Perp passes it to the fees module
+    /// (`PerpLogic._utilization`): `min(floor(openInterest · 1e6 /
+    /// capacity), 1e6)`, and `1e6` for a side with no capacity. Capped
     /// because the band can fall below the open interest it prices.
-    pub fn utilization_e6(&self, side: Side) -> Option<u32> {
-        if self.close_capacity.is_some() {
-            return Some(v1_utilization_e6(
-                *self.open_interest.on(side),
-                *self.capacity.on(side),
-            ));
+    pub fn utilization_e6(&self, side: Side) -> u32 {
+        let (open_interest, capacity) = (*self.open_interest.on(side), *self.capacity.on(side));
+        if capacity.is_zero() {
+            return SCALE_1E6;
         }
-        // `mul_div` fails only on a zero divisor, which is the same
-        // condition the contract answers with `type(uint24).max` instead of
-        // a ratio — so the guard and the error are one thing, and `ok()`
-        // is the whole of it. Inventing a value for an unreachable branch
-        // would put a number here that reads as 4294% utilization, which is
-        // the sentinel this signature exists to avoid.
-        mul_div(
-            U256::from(self.open_interest.on(side).atoms()),
-            U256::from(SCALE_1E6),
-            U256::from(self.capacity.on(side).atoms()),
-            Rounding::TowardZero,
-        )
-        .ok()
-        .map(|utilization| utilization.saturating_to())
+        let utilization = U512::from(open_interest.atoms()) * U512::from(SCALE_1E6)
+            / U512::from(capacity.atoms());
+        utilization.min(U512::from(SCALE_1E6)).to::<u32>()
     }
-}
-
-/// `v1.0.0`'s `_utilization`: `min(floor(openInterest · 1e6 / capacity),
-/// 1e6)`, and `1e6` for no capacity.
-fn v1_utilization_e6(open_interest: PerpAtoms, capacity: PerpAtoms) -> u32 {
-    if capacity.is_zero() {
-        return SCALE_1E6;
-    }
-    let utilization =
-        U512::from(open_interest.atoms()) * U512::from(SCALE_1E6) / U512::from(capacity.atoms());
-    utilization.min(U512::from(SCALE_1E6)).to::<u32>()
 }
 
 /// The capacity a maker `band` adds at `sqrt_price`, exact to the contract
@@ -281,7 +201,8 @@ pub fn band_capacity(sqrt_price: SqrtPrice, band: &MakerBand) -> Result<Capacity
     PricedRange::new(sqrt_price, &band.range)?.capacity(band.liquidity)
 }
 
-/// A removed band's contribution in X64 perp atoms, at the current pool price.
+/// A removed band's contribution in X64 perp atoms, at the current pool
+/// price, keyed as [`band_capacity`] keys it.
 pub fn band_capacity_x64(
     sqrt_price: SqrtPrice,
     band: &MakerBand,
@@ -309,8 +230,9 @@ pub fn band_capacity_x64(
 ///
 /// # Errors
 ///
-/// - [`ValidationError::NoBandCapacity`] if the price sits at or beyond the
-///   range's edge on `side`, so no liquidity in it backs that side
+/// - [`ValidationError::NoBandCapacity`] if no part of the range lies on the
+///   side of the price that backs `side`: below it for longs, above it for
+///   shorts
 /// - [`ValidationError::InvalidPrice`] if `sqrt_price` is zero
 /// - [`ValidationError::Overflow`] if the liquidity exceeds `u128`, or if
 ///   either side of the band's capacity at that liquidity does, where the
@@ -376,14 +298,14 @@ impl PricedRange {
         })
     }
 
-    /// The sqrt-price span backing `side`: above the price for longs,
-    /// below it for shorts. Empty when the price sits at or beyond the
-    /// band's edge on that side, which reproduces the contract's three
-    /// branches.
+    /// The sqrt-price span backing `side`: below the price for longs,
+    /// whose closes sell into it, and above it for shorts. Empty when the
+    /// price sits at or beyond the band's edge on that side, which
+    /// reproduces the contract's three branches.
     fn span(&self, side: Side) -> (U256, U256) {
         match side {
-            Side::Long => (self.sqrt_clamped, self.sqrt_upper),
-            Side::Short => (self.sqrt_lower, self.sqrt_clamped),
+            Side::Long => (self.sqrt_lower, self.sqrt_clamped),
+            Side::Short => (self.sqrt_clamped, self.sqrt_upper),
         }
     }
 
@@ -418,17 +340,11 @@ mod tests {
         let pair = |long, short| Capacity::new(PerpAtoms::new(long), PerpAtoms::new(short));
         let market = MarketCapacity {
             open_interest: pair(6, 2),
-            close_capacity: Some(pair(9, 12)),
+            close_capacity: pair(9, 12),
             ..Default::default()
         };
-        assert_eq!(
-            market.physical_headroom(Side::Long),
-            Some(PerpAtoms::new(10))
-        );
-        assert_eq!(
-            market.physical_headroom(Side::Short),
-            Some(PerpAtoms::new(3))
-        );
+        assert_eq!(market.physical_headroom(Side::Long), PerpAtoms::new(10));
+        assert_eq!(market.physical_headroom(Side::Short), PerpAtoms::new(3));
         // A close or liquidation of two shorts buys two. Long OI fills long depth.
         let depth = pair(6, 2);
         for size in [1, 2] {
@@ -471,7 +387,7 @@ mod tests {
         ));
         let quarter = U256::ONE << 62;
         let depth = PerSide::new(quarter * U256::from(41), U256::ZERO);
-        let band = PerSide::new(U256::ZERO, quarter * U256::from(3));
+        let band = PerSide::new(quarter * U256::from(3), U256::ZERO);
         // 10.25 - 0.75 leaves 9.5 atoms for long closes.
         assert!(!MarketCapacity::fits_maker_removal(
             pair(10, 0),
@@ -493,78 +409,6 @@ mod tests {
         ));
     }
 
-    /// The contract's check order: the interest at the removal before the
-    /// converted residual, long before short; and the last maker's removal
-    /// refuses any interest left, the W11 one-maker case among them.
-    #[test]
-    fn a_maker_removal_is_refused_on_the_side_the_contract_checks_first() {
-        let pair =
-            |long: u128, short: u128| PerSide::new(PerpAtoms::new(long), PerpAtoms::new(short));
-        let atoms = |n: u64| U256::from(n) << 64;
-        let depth = PerSide::new(atoms(10), atoms(10));
-        let no_band = PerSide::new(U256::ZERO, U256::ZERO);
-        let refuse = |interest, residual: i128, last| {
-            MarketCapacity::maker_removal_refusal(
-                interest,
-                PerpDelta::new(residual),
-                depth,
-                no_band,
-                last,
-            )
-            .unwrap()
-            .map(|(side, _)| side)
-        };
-        assert_eq!(refuse(pair(10, 10), 0, false), None);
-        assert_eq!(refuse(pair(11, 11), 0, false), Some(Side::Long));
-        assert_eq!(refuse(pair(10, 11), 0, false), Some(Side::Short));
-        // The residual is checked after the interest at the removal.
-        assert_eq!(refuse(pair(10, 10), 1, false), Some(Side::Long));
-        assert_eq!(refuse(pair(10, 11), 1, false), Some(Side::Short));
-        assert_eq!(refuse(pair(4, 10), -1, false), Some(Side::Short));
-        assert_eq!(refuse(pair(4, 9), -1, false), None);
-        // The interest named is the one checked: with the residual only
-        // when the interest at the removal fits.
-        assert_eq!(
-            MarketCapacity::maker_removal_refusal(
-                pair(4, 10),
-                PerpDelta::new(-3),
-                depth,
-                no_band,
-                false
-            )
-            .unwrap(),
-            Some((Side::Short, PerpAtoms::new(13)))
-        );
-        assert_eq!(
-            MarketCapacity::maker_removal_refusal(
-                pair(12, 0),
-                PerpDelta::new(5),
-                depth,
-                no_band,
-                false
-            )
-            .unwrap(),
-            Some((Side::Long, PerpAtoms::new(12)))
-        );
-        // The last maker clears both depths.
-        assert_eq!(refuse(pair(0, 0), 0, true), None);
-        assert_eq!(refuse(pair(0, 0), -1, true), Some(Side::Short));
-        assert_eq!(refuse(pair(1, 0), -1, true), Some(Side::Long));
-        assert_eq!(refuse(pair(0, 1), 1, true), Some(Side::Short));
-        // A band's contribution leaves the opposite side's depth.
-        let band = PerSide::new(atoms(0), atoms(3));
-        assert_eq!(
-            MarketCapacity::maker_removal_refusal(pair(8, 0), PerpDelta::ZERO, depth, band, false)
-                .unwrap(),
-            Some((Side::Long, PerpAtoms::new(8)))
-        );
-        assert_eq!(
-            MarketCapacity::maker_removal_refusal(pair(7, 10), PerpDelta::ZERO, depth, band, false)
-                .unwrap(),
-            None
-        );
-    }
-
     fn range(lower: i32, upper: i32) -> TickRange {
         TickRange::new(lower, upper).unwrap()
     }
@@ -576,7 +420,8 @@ mod tests {
     /// A mainnet maker open, reproduced exactly: the pool price just before
     /// the open, the band, its liquidity, and the capacity the contract
     /// stored (`makerDetails(pos_id).capacity`, equal to the `capacity()`
-    /// delta across the open).
+    /// delta across the open). That build stored `calcCapacity`'s names,
+    /// so its `long` is this `short` and its `short` this `long`.
     struct GoldenOpen {
         sqrt_price: SqrtPrice,
         tick_lower: i32,
@@ -597,8 +442,8 @@ mod tests {
             tick_upper: 38100,
             liquidity: 1_757_959,
             capacity: Capacity {
-                long: PerpAtoms::new(58_993),
-                short: PerpAtoms::new(133_075),
+                long: PerpAtoms::new(133_075),
+                short: PerpAtoms::new(58_993),
             },
         },
         // pos 1202, block 506149884: band straddles the price.
@@ -608,8 +453,8 @@ mod tests {
             tick_upper: 38670,
             liquidity: 97_506_535,
             capacity: Capacity {
-                long: PerpAtoms::new(1_034_395),
-                short: PerpAtoms::new(1_297_356),
+                long: PerpAtoms::new(1_297_356),
+                short: PerpAtoms::new(1_034_395),
             },
         },
         // pos 1377, block 506873284: band entirely below the price.
@@ -619,8 +464,8 @@ mod tests {
             tick_upper: 33090,
             liquidity: 39_437_273,
             capacity: Capacity {
-                long: PerpAtoms::ZERO,
-                short: PerpAtoms::new(809_687),
+                long: PerpAtoms::new(809_687),
+                short: PerpAtoms::ZERO,
             },
         },
     ];
@@ -653,14 +498,14 @@ mod tests {
         let g = &GOLDEN[0];
         let x64 = band_capacity_x64(g.sqrt_price, &band(g.tick_lower, g.tick_upper, g.liquidity))
             .unwrap();
-        assert_eq!(x64.long, uint!(1088234644780566792212735_U256));
-        assert_eq!(x64.short, uint!(2454817776925076759524045_U256));
+        assert_eq!(x64.short, uint!(1088234644780566792212735_U256));
+        assert_eq!(x64.long, uint!(2454817776925076759524045_U256));
         assert_eq!(
-            x64.long & U256::from(u64::MAX),
+            x64.short & U256::from(u64::MAX),
             U256::from(5871640219213730047_u64)
         );
         assert_eq!(
-            x64.short & U256::from(u64::MAX),
+            x64.long & U256::from(u64::MAX),
             U256::from(17309316178178224845_u64)
         );
     }
@@ -694,8 +539,9 @@ mod tests {
         ));
     }
 
-    /// The contract's branch edges: a price exactly on the lower bound is
-    /// all long, exactly on the upper bound all short.
+    /// The contract's branch edges: a price exactly on the lower bound
+    /// leaves the whole band above it, backing shorts; exactly on the upper
+    /// bound the whole band is below it, backing longs.
     #[test]
     fn band_capacity_edges_are_one_sided() {
         let liquidity = 1_000_000_000;
@@ -717,16 +563,16 @@ mod tests {
         assert_eq!(
             at_lower,
             Capacity {
-                long: full,
-                short: PerpAtoms::ZERO
+                long: PerpAtoms::ZERO,
+                short: full
             }
         );
         let at_upper = band_capacity(sqrt_upper, &full_band).unwrap();
         assert_eq!(
             at_upper,
             Capacity {
-                long: PerpAtoms::ZERO,
-                short: full
+                long: full,
+                short: PerpAtoms::ZERO
             }
         );
         assert_eq!(
@@ -735,9 +581,8 @@ mod tests {
         );
     }
 
-    /// HORMUZ-TRAFFIC `capacity()` and `openInterest()` at block
-    /// 507526321.
-    const HORMUZ_TRAFFIC: MarketCapacity = MarketCapacity {
+    /// A market with open interest inside its band on both sides.
+    const INSIDE_ITS_BAND: MarketCapacity = MarketCapacity {
         block: BlockContext {
             number: 507_526_321,
             hash: B256::ZERO,
@@ -748,90 +593,60 @@ mod tests {
             short: PerpAtoms::new(51_603_209),
         },
         open_interest: PerSide::new(PerpAtoms::new(37_772_806), PerpAtoms::new(42_582_564)),
-        close_capacity: None,
+        close_capacity: Capacity {
+            long: PerpAtoms::ZERO,
+            short: PerpAtoms::ZERO,
+        },
     };
 
     #[test]
     fn market_utilization_matches_the_contract_formula() {
         // floor(37772806e6 / 60883605) and floor(42582564e6 / 51603209).
-        assert_eq!(HORMUZ_TRAFFIC.utilization_e6(Side::Long), Some(620_410));
-        assert_eq!(HORMUZ_TRAFFIC.utilization_e6(Side::Short), Some(825_192));
+        assert_eq!(INSIDE_ITS_BAND.utilization_e6(Side::Long), 620_410);
+        assert_eq!(INSIDE_ITS_BAND.utilization_e6(Side::Short), 825_192);
         assert_eq!(
-            HORMUZ_TRAFFIC.headroom(Side::Long),
+            INSIDE_ITS_BAND.headroom(Side::Long),
             PerpAtoms::new(23_110_799)
         );
         assert_eq!(
-            HORMUZ_TRAFFIC.headroom(Side::Short),
+            INSIDE_ITS_BAND.headroom(Side::Short),
             PerpAtoms::new(9_020_645)
         );
         assert_eq!(
-            *HORMUZ_TRAFFIC.open_interest.on(Side::Short),
+            *INSIDE_ITS_BAND.open_interest.on(Side::Short),
             PerpAtoms::new(42_582_564)
         );
     }
 
+    /// A side with no band is full, a ratio is floored, and open interest
+    /// past the band is capped at 100% rather than reported above it; the
+    /// headroom past the band is zero.
     #[test]
-    fn market_utilization_edges() {
-        let empty = MarketCapacity::default();
-        assert_eq!(empty.utilization_e6(Side::Long), None);
-        assert_eq!(empty.headroom(Side::Short), PerpAtoms::ZERO);
-
-        let full = MarketCapacity {
-            block: BlockContext::default(),
-            capacity: Capacity {
-                long: PerpAtoms::new(u128::MAX),
-                short: PerpAtoms::new(1),
-            },
-            open_interest: PerSide::uniform(PerpAtoms::new(u128::MAX)),
-            close_capacity: None,
-        };
-        assert_eq!(full.utilization_e6(Side::Long), Some(SCALE_1E6));
-        assert_eq!(full.headroom(Side::Long), PerpAtoms::ZERO);
-        assert_eq!(full.utilization_e6(Side::Short), Some(u32::MAX));
-        assert_eq!(full.headroom(Side::Short), PerpAtoms::ZERO);
-    }
-
-    /// `v1.0.0`'s rule, which a market with a close capacity follows: a
-    /// side with no band is full, a ratio is floored, and open interest
-    /// past the band is capped at 100% rather than reported above it.
-    #[test]
-    fn v1_utilization_is_full_at_no_capacity_and_capped() {
-        let v1 = |capacity: [u128; 2], open_interest: [u128; 2]| MarketCapacity {
+    fn utilization_is_full_at_no_capacity_and_capped() {
+        let market = |capacity: [u128; 2], open_interest: [u128; 2]| MarketCapacity {
             block: BlockContext::default(),
             capacity: Capacity::new(PerpAtoms::new(capacity[0]), PerpAtoms::new(capacity[1])),
             open_interest: PerSide::new(
                 PerpAtoms::new(open_interest[0]),
                 PerpAtoms::new(open_interest[1]),
             ),
-            close_capacity: Some(Capacity::default()),
+            close_capacity: Capacity::default(),
         };
-        let empty = v1([0, 0], [0, 0]);
-        assert_eq!(empty.utilization_e6(Side::Long), Some(SCALE_1E6));
-        assert_eq!(empty.utilization_e6(Side::Short), Some(SCALE_1E6));
+        let empty = market([0, 0], [0, 0]);
+        assert_eq!(empty.utilization_e6(Side::Long), SCALE_1E6);
+        assert_eq!(empty.utilization_e6(Side::Short), SCALE_1E6);
+        assert_eq!(empty.headroom(Side::Short), PerpAtoms::ZERO);
 
         // The W12 scenario after its first touch: floor(400000e6 / 558864).
-        let touched = v1([577_953, 558_864], [850_000, 400_000]);
-        assert_eq!(touched.utilization_e6(Side::Long), Some(SCALE_1E6));
-        assert_eq!(touched.utilization_e6(Side::Short), Some(715_737));
+        let touched = market([577_953, 558_864], [850_000, 400_000]);
+        assert_eq!(touched.utilization_e6(Side::Long), SCALE_1E6);
+        assert_eq!(touched.utilization_e6(Side::Short), 715_737);
+        assert_eq!(touched.headroom(Side::Long), PerpAtoms::ZERO);
 
-        let huge = v1([1, u128::MAX], [u128::MAX, u128::MAX]);
-        assert_eq!(huge.utilization_e6(Side::Long), Some(SCALE_1E6));
-        assert_eq!(huge.utilization_e6(Side::Short), Some(SCALE_1E6));
-
-        // The same totals on an earlier build keep that build's rule.
-        let earlier = MarketCapacity {
-            close_capacity: None,
-            ..touched
-        };
-        assert_eq!(earlier.utilization_e6(Side::Long), Some(1_470_707));
-        assert_eq!(
-            MarketCapacity {
-                close_capacity: None,
-                ..empty
-            }
-            .utilization_e6(Side::Long),
-            None
-        );
+        let huge = market([1, u128::MAX], [u128::MAX, u128::MAX]);
+        assert_eq!(huge.utilization_e6(Side::Long), SCALE_1E6);
+        assert_eq!(huge.utilization_e6(Side::Short), SCALE_1E6);
+        assert_eq!(huge.headroom(Side::Short), PerpAtoms::ZERO);
     }
 
     /// The range is valid by construction; the price is the one input
@@ -895,8 +710,8 @@ mod tests {
             for side in [Side::Long, Side::Short] {
                 assert_least(sqrt_price, 30_000, 38_000, side, target);
             }
-            assert_least(sqrt_price, 36_000, 40_000, Side::Long, target);
-            assert_least(sqrt_price, 20_000, 30_000, Side::Short, target);
+            assert_least(sqrt_price, 36_000, 40_000, Side::Short, target);
+            assert_least(sqrt_price, 20_000, 30_000, Side::Long, target);
         }
     }
 
@@ -907,7 +722,7 @@ mod tests {
             liquidity_for_capacity(
                 sqrt_price,
                 &range(20_000, 30_000),
-                Side::Long,
+                Side::Short,
                 PerpAtoms::new(1)
             ),
             Err(ValidationError::NoBandCapacity {
@@ -919,7 +734,7 @@ mod tests {
             liquidity_for_capacity(
                 sqrt_price,
                 &range(36_000, 40_000),
-                Side::Short,
+                Side::Long,
                 PerpAtoms::new(1)
             ),
             Err(ValidationError::NoBandCapacity { .. })
@@ -937,24 +752,24 @@ mod tests {
     }
 
     /// The inverse at the contract's branch edges: with the price exactly on
-    /// the lower tick the whole band backs longs, exactly on the upper tick
-    /// the whole band backs shorts, and the empty side is rejected.
+    /// the lower tick the whole band backs shorts, exactly on the upper tick
+    /// the whole band backs longs, and the empty side is rejected.
     #[test]
     fn liquidity_for_capacity_at_band_edges() {
         let sqrt_lower = get_sqrt_ratio_at_tick(30_000).unwrap();
         let sqrt_upper = get_sqrt_ratio_at_tick(38_000).unwrap();
         for target in [1, 1_000_000, u64::MAX as u128] {
             let target = PerpAtoms::new(target);
-            assert_least(sqrt_lower, 30_000, 38_000, Side::Long, target);
-            assert_least(sqrt_upper, 30_000, 38_000, Side::Short, target);
+            assert_least(sqrt_lower, 30_000, 38_000, Side::Short, target);
+            assert_least(sqrt_upper, 30_000, 38_000, Side::Long, target);
         }
         let one = PerpAtoms::new(1);
         assert!(matches!(
-            liquidity_for_capacity(sqrt_lower, &range(30_000, 38_000), Side::Short, one),
+            liquidity_for_capacity(sqrt_lower, &range(30_000, 38_000), Side::Long, one),
             Err(ValidationError::NoBandCapacity { .. })
         ));
         assert!(matches!(
-            liquidity_for_capacity(sqrt_upper, &range(30_000, 38_000), Side::Long, one),
+            liquidity_for_capacity(sqrt_upper, &range(30_000, 38_000), Side::Short, one),
             Err(ValidationError::NoBandCapacity { .. })
         ));
     }
@@ -979,10 +794,10 @@ mod tests {
         let sqrt_price = get_sqrt_ratio_at_tick(MAX_TICK).unwrap();
         let full = band_capacity(sqrt_price, &band(0, MAX_TICK, u128::MAX))
             .unwrap()
-            .short;
-        assert_least(sqrt_price, 0, MAX_TICK, Side::Short, full);
+            .long;
+        assert_least(sqrt_price, 0, MAX_TICK, Side::Long, full);
         assert_eq!(
-            liquidity_for_capacity(sqrt_price, &range(0, MAX_TICK), Side::Short, full).unwrap(),
+            liquidity_for_capacity(sqrt_price, &range(0, MAX_TICK), Side::Long, full).unwrap(),
             LUnits::new(u128::MAX)
         );
     }
@@ -998,7 +813,7 @@ mod tests {
             liquidity_for_capacity(
                 sqrt_price,
                 &range(MIN_TICK, 0),
-                Side::Short,
+                Side::Long,
                 PerpAtoms::new(u128::MAX)
             ),
             Err(ValidationError::Overflow { .. })
@@ -1012,7 +827,7 @@ mod tests {
             liquidity_for_capacity(
                 sqrt_price,
                 &range(0, 1),
-                Side::Short,
+                Side::Long,
                 PerpAtoms::new(u128::MAX)
             ),
             Err(ValidationError::NoBandCapacity { .. })
@@ -1021,7 +836,7 @@ mod tests {
             liquidity_for_capacity(
                 sqrt_price,
                 &range(-1, 1),
-                Side::Short,
+                Side::Long,
                 PerpAtoms::new(u128::MAX)
             ),
             Err(ValidationError::Overflow { .. })

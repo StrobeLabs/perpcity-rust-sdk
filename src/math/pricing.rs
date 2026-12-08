@@ -3,8 +3,8 @@
 //! Three prices, one relation. The pool price (`ammPrice` on chain) is the
 //! AMM's; the index is the beacon's; the contract smooths both into a
 //! [`PricePair`] of EMAs ([`calculate_emas`], exact to the Solady
-//! arithmetic, the same `_calcEmas` on every build); and the mark is the
-//! fair price of all four. `PerpLogic.accrue` sets `snap.markPrice =
+//! arithmetic of `_calcEmas`); and the mark is the fair price of all four.
+//! `PerpLogic.accrue` sets `snap.markPrice =
 //! pricing.fairPrice(spots.ammPrice, spots.index, emas.ammPrice,
 //! emas.index)` with `emas` advanced to the block timestamp — [`Mark`] is
 //! those inputs at one block, with the pricing module's answer. Every
@@ -12,30 +12,14 @@
 //! leg price at this fair price, never at the raw pool price.
 //!
 //! The pricing module is the market's, and governance can swap it, so its
-//! rule is a fact of the build. A `v1.0.0` market's `Pricing` anchors the
-//! mark to the index, `index ± min(|emaAmm − emaIndex|, index ·
-//! maxPremiumRatio)`, and ignores the pool price; the SDK asks the module
-//! by `eth_call` rather than port it, so [`Mark::price`] is the module's
-//! word. The earlier builds' rule is ported below as [`fair_price`].
+//! rule is not ported: the deployed `Pricing` anchors the mark to the
+//! index, `index ± min(|emaAmm − emaIndex|, index · maxPremiumRatio)`, and
+//! ignores the pool price, and the SDK asks the module by `eth_call`, so
+//! [`Mark::price`] is the module's word.
 //!
-//! A `v1.0.0` market also refuses its beacon's index when it is older than
-//! the market's latency or outside the price domain; [`BeaconIndex`] holds
+//! A market also refuses its beacon's index when it is older than the
+//! market's latency or outside the price domain; [`BeaconIndex`] holds
 //! what that test reads.
-//!
-//! The earlier builds' module is perpcity-contracts `test/mocks/Pricing.sol`, which
-//! `script/Deploy.s.sol` deploys as the production module (on Arbitrum One
-//! at `0xf4689da0cac3f23a04145236dbfe81c3c58cfe22`, per HORMUZ-TRAFFIC
-//! `0x137e…5b17`'s `modules()` on 2026-09-07):
-//!
-//! ```solidity
-//! function fairPrice(uint256 ammPrice, uint256 index, uint256 emaAmmPrice, uint256 emaIndex)
-//!     external pure returns (uint256)
-//! {
-//!     uint256 adjustedIndex = index + emaAmmPrice;
-//!     uint256 delta = adjustedIndex > emaIndex ? adjustedIndex - emaIndex : 0;
-//!     return FixedPointMathLib.avg(ammPrice, delta);
-//! }
-//! ```
 
 use alloy::primitives::{I256, U256, uint};
 use serde::{Deserialize, Serialize};
@@ -134,48 +118,12 @@ pub struct Mark {
     pub index: Price,
     /// The EMAs as of the block timestamp.
     pub emas: PricePair,
-    /// The pricing module's `fairPrice` of the four: on the earlier builds
-    /// the port [`fair_price`], on `v1.0.0` the module's own answer by
-    /// `eth_call` at the block.
+    /// The pricing module's `fairPrice` of the four: the module's own
+    /// answer by `eth_call` at the block.
     pub price: Price,
 }
 
 impl Mark {
-    /// The mark from the raw views on the two earlier builds: the stored
-    /// EMAs, last touched at `last_touch`, advanced to the block timestamp,
-    /// and priced by their module's rule, [`fair_price`]. A `v1.0.0`
-    /// market's module is asked instead ([`StateAt::mark`](crate::StateAt::mark)).
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::Overflow`] when a price exceeds `uint128`, and
-    /// [`ValidationError::InvalidConfig`] on a zero EMA window with time to
-    /// advance across.
-    pub fn advanced(
-        block: BlockContext,
-        pool_price: Price,
-        index: Price,
-        stored_emas: PricePair,
-        last_touch: u64,
-        ema_window: u64,
-    ) -> Result<Self, ValidationError> {
-        let spot = PricePair::try_from_x96(pool_price.x96(), index.x96())?;
-        let emas = calculate_emas(stored_emas, spot, last_touch, block.timestamp, ema_window)?;
-        let price = fair_price(
-            pool_price,
-            index,
-            Price::from_x96(U256::from(emas.amm)),
-            Price::from_x96(U256::from(emas.index)),
-        );
-        Ok(Self {
-            block,
-            pool_price,
-            index,
-            emas,
-            price,
-        })
-    }
-
     /// The price the contract marks at: [`Self::price`].
     pub fn fair_price(&self) -> Price {
         self.price
@@ -278,57 +226,6 @@ impl Emas {
         let emas = calculate_emas(self.pair()?, spot, self.last_touch, timestamp, ema_window)?;
         Ok(Self::stored(emas, timestamp.max(self.last_touch)))
     }
-
-    /// The earlier builds' mark at `timestamp`: [`fair_price`] of the spot
-    /// prices and this pair advanced to it. A `v1.0.0` market's module
-    /// prices by another rule, which the SDK asks the module for rather
-    /// than port, so a cache of one marks by an `eth_call`
-    /// ([`StateAt::mark`](crate::StateAt::mark)), not by this.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::advanced`].
-    pub fn mark(
-        self,
-        pool_price: Price,
-        index: Price,
-        timestamp: u64,
-        ema_window: u64,
-    ) -> Result<Price, ValidationError> {
-        let emas = self.advanced(pool_price, index, timestamp, ema_window)?;
-        Ok(fair_price(pool_price, index, emas.amm_price, emas.index))
-    }
-}
-
-/// Solady `FixedPointMathLib.avg`: `floor((a + b) / 2)` without the
-/// intermediate sum, so it cannot overflow.
-fn avg(a: U256, b: U256) -> U256 {
-    (a & b) + ((a ^ b) >> 1)
-}
-
-/// The deployed `fairPrice`, exact (see the module docs).
-///
-/// `index + emaAmmPrice` cannot overflow for chain-sourced inputs (both are
-/// `uint128` on chain); the port saturates instead of panicking on
-/// out-of-domain callers, where the contract would revert.
-pub fn fair_price(
-    pool_price: Price,
-    index: Price,
-    ema_pool_price: Price,
-    ema_index: Price,
-) -> Price {
-    let adjusted_index = index.x96().saturating_add(ema_pool_price.x96());
-    let delta = adjusted_index.saturating_sub(ema_index.x96());
-    Price::from_x96(avg(pool_price.x96(), delta))
-}
-
-/// [`fair_price`] in human units, for f64 simulators:
-/// `(pool + max(index + ema_pool − ema_index, 0)) / 2`.
-///
-/// The `_f64` names the lossy twin, since the exact one is the default.
-pub fn fair_price_f64(pool_price: f64, index: f64, ema_pool_price: f64, ema_index: f64) -> f64 {
-    let delta = (index + ema_pool_price - ema_index).max(0.0);
-    (pool_price + delta) / 2.0
 }
 
 #[cfg(test)]
@@ -336,16 +233,11 @@ mod tests {
     use alloy::primitives::uint;
 
     use super::*;
-    use crate::constants::{Q96, Q96_PRECISION};
+    use crate::constants::Q96;
 
     /// A price from its Q96 word.
     fn p(x96: U256) -> Price {
         Price::from_x96(x96)
-    }
-
-    /// The same, as the `f64` a person reads.
-    fn f(x96: U256) -> f64 {
-        p(x96).to_f64().unwrap()
     }
 
     /// A live accrue, reproduced to the digit: HORMUZ-TRAFFIC's
@@ -354,43 +246,7 @@ mod tests {
     /// and `lastTouch` are the state at block 510213599; the spot pool
     /// price is `poolState().ammPrice` at block 510213600, since the swap
     /// in that transaction ran before the accrue; the index is the beacon's
-    /// at either block. The fair price is the deployed pricing module's
-    /// `fairPrice` of the result, by `eth_call` at the same block.
-    #[test]
-    fn advancing_the_mark_reproduces_a_live_accrue() {
-        let block = BlockContext {
-            number: 510213600,
-            timestamp: 1790734624,
-            ..BlockContext::default()
-        };
-        let stored = PricePair {
-            amm: 3320491901781519017281026778664,
-            index: 3084589206424849219740478559607,
-        };
-        let mark = Mark::advanced(
-            block,
-            p(uint!(3333452930552967749837079299470_U256)),
-            p(uint!(3248354663084837841335301963776_U256)),
-            stored,
-            1790734324,
-            3600,
-        )
-        .unwrap();
-        assert_eq!(
-            mark.emas,
-            PricePair {
-                amm: 3321528208423946384037633669774,
-                index: 3097683169375594803637957648468,
-            }
-        );
-        assert_eq!(
-            mark.fair_price(),
-            p(uint!(3402826316343078585786028642276_U256))
-        );
-    }
-
-    /// The stored pair advances to the live accrue's result exactly, and
-    /// its mark is the fair price of that result.
+    /// at either block.
     #[test]
     fn the_stored_pair_advances_as_the_contract_did() {
         let (amm, index) = (
@@ -412,14 +268,9 @@ mod tests {
                 last_touch: 1790734624,
             }
         );
-        assert_eq!(
-            stored.mark(amm, index, 1790734624, 3600).unwrap(),
-            p(uint!(3402826316343078585786028642276_U256))
-        );
     }
 
-    /// With no time since the last touch the stored pair stands, and the
-    /// mark is the fair price of the spots and that pair.
+    /// With no time since the last touch the stored pair stands.
     #[test]
     fn a_pair_with_nothing_to_advance_stands() {
         let one = Price::try_from(1.0).unwrap();
@@ -433,10 +284,6 @@ mod tests {
             last_touch: 10,
         };
         assert_eq!(stored.advanced(spot, index, 10, 3_600).unwrap(), stored);
-        assert_eq!(
-            stored.mark(spot, index, 10, 3_600).unwrap(),
-            fair_price(spot, index, one, one)
-        );
     }
 
     #[test]
@@ -452,78 +299,19 @@ mod tests {
         assert_eq!(calculate_emas(stored, spot, 10, 10, 3600).unwrap(), stored);
     }
 
-    /// With no time since the last touch the stored EMAs stand, and with
-    /// every input equal the fair price is that price.
-    #[test]
-    fn a_mark_with_nothing_to_advance_prices_at_its_inputs() {
-        let block = BlockContext {
-            timestamp: 1_700_000_000,
-            ..BlockContext::default()
-        };
-        let one = Q96.to::<u128>();
-        let stored = PricePair {
-            amm: one,
-            index: one,
-        };
-        let mark = Mark::advanced(block, p(Q96), p(Q96), stored, block.timestamp, 3_600).unwrap();
-        assert_eq!(mark.emas, stored);
-        assert_eq!(mark.fair_price(), p(Q96));
-    }
-
     /// Time to advance across with no window to advance by is the
     /// contract's misconfiguration, surfaced rather than divided by.
     #[test]
-    fn a_zero_window_cannot_advance_a_mark() {
-        let block = BlockContext {
-            timestamp: 1_700_000_001,
-            ..BlockContext::default()
-        };
+    fn a_zero_window_cannot_advance_a_pair() {
         let one = Q96.to::<u128>();
         let stored = PricePair {
             amm: one,
             index: one,
         };
         assert!(matches!(
-            Mark::advanced(block, p(Q96), p(Q96), stored, block.timestamp - 1, 0),
+            calculate_emas(stored, stored, 10, 11, 0),
             Err(ValidationError::InvalidConfig { .. })
         ));
-    }
-
-    /// Golden vectors verified 2026-09-07 by `eth_call` to the deployed
-    /// pricing module `0xf4689da0cac3f23a04145236dbfe81c3c58cfe22` on
-    /// Arbitrum One. The first is HORMUZ-TRAFFIC's live `poolState().ammPrice`
-    /// and `emas()` at the time, with index = 40 × 2^96.
-    #[test]
-    fn matches_deployed_fair_price() {
-        assert_eq!(
-            fair_price(
-                p(uint!(0x2e8d7e0b44090ee63765fb855f_U256)),
-                p(uint!(0x280000000000000000000000000_U256)),
-                p(uint!(0x2e4e1d5d09c24b2a50779abaf3_U256)),
-                p(uint!(0x2dc0f47dc4c7764d34d2f6a88f_U256)),
-            ),
-            p(uint!(0x1578d53754481f1e1a9854fcbe1_U256))
-        );
-        // The clamp: index + emaAmm < emaIndex gives delta 0.
-        assert_eq!(
-            fair_price(
-                p(U256::from(1001u32)),
-                p(U256::ONE),
-                p(U256::ONE),
-                p(U256::from(1_000_000u32))
-            ),
-            p(U256::from(500u32))
-        );
-        // Floor of an odd sum.
-        assert_eq!(
-            fair_price(
-                p(U256::from(7u8)),
-                p(U256::from(3u8)),
-                p(U256::from(4u8)),
-                p(U256::from(2u8))
-            ),
-            p(U256::from(6u8))
-        );
     }
 
     /// `SafeBeaconIndex.read`: an update exactly `latency` old is taken,
@@ -557,37 +345,5 @@ mod tests {
         assert!(at(V1_MAX_INDEX_X96).is_in_domain());
         assert!(!at(V1_MIN_INDEX_X96 - U256::from(1u8)).is_in_domain());
         assert!(!at(V1_MAX_INDEX_X96 + U256::from(1u8)).is_in_domain());
-    }
-
-    #[test]
-    fn saturates_instead_of_panicking() {
-        assert_eq!(
-            fair_price(p(U256::MAX), p(U256::MAX), p(U256::MAX), p(U256::ZERO)),
-            p(U256::MAX)
-        );
-        assert_eq!(
-            fair_price(p(U256::ZERO), p(U256::ZERO), p(U256::ZERO), p(U256::MAX)),
-            p(U256::ZERO)
-        );
-    }
-
-    #[test]
-    fn the_f64_twin_agrees_with_the_exact_one() {
-        let amm = uint!(0x2e8d7e0b44090ee63765fb855f_U256);
-        let index = uint!(0x280000000000000000000000000_U256);
-        let ema_amm = uint!(0x2e4e1d5d09c24b2a50779abaf3_U256);
-        let ema_index = uint!(0x2dc0f47dc4c7764d34d2f6a88f_U256);
-        let exact = fair_price(p(amm), p(index), p(ema_amm), p(ema_index))
-            .to_f64()
-            .unwrap();
-        let approx = fair_price_f64(f(amm), f(index), f(ema_amm), f(ema_index));
-        // The f64 view rounds to Q96_PRECISION, so agree to that.
-        assert!(
-            (exact - approx).abs() < Q96_PRECISION,
-            "{exact} vs {approx}"
-        );
-
-        assert_eq!(fair_price_f64(1001.0, 1.0, 1.0, 1_000_000.0), 500.5);
-        assert_eq!(fair_price_f64(7.0, 3.0, 4.0, 2.0), 6.0);
     }
 }

@@ -34,6 +34,17 @@ from the feed. A consumer that must not miss events bootstraps from the
 tape and reconciles after a gap; the feed alone is not a source of truth
 about the past, only about the present.
 
+The market feed keeps all configured controllers. Its beacon history picks
+the active emitter at each print. On rotation to a new address it establishes
+the wider subscription before reading the intervening blocks. It replays
+from the log immediately after the rotation and suppresses matching block
+hashes and log indexes already delivered by the backfill. A failed RPC
+backfill is retried on the next read.
+
+A removed market log or a backfill missing the delivered rotation closes
+the feed with `MarketFeedInvalidated`. The caller verifies its checkpoint
+and rebuilds from canonical history before resubscribing.
+
 **A published snapshot is atomic or nothing.** The taker feed refreshes
 by several reads and publishes only when every read succeeded against
 one block hash. A consumer never sees a snapshot whose fields came from
@@ -59,7 +70,7 @@ log of this vocabulary that will not decode reaches the consumer as the
 hole it is, where an admin log the vocabulary does not speak is skipped;
 the feed reads on either way, and `None` means the socket is gone.
 `next_stamped` hands back the same event as the `TapeEvent` a scan would
-have built from the log, with its block, block hash, log index, timestamp
+have built from the log, with its emitter, block, block hash, log index, timestamp
 and transaction, reading one header when the subscription omits the
 timestamp. A fold written over the tape therefore runs over the feed
 unchanged, which is the point of the two tenses sharing one row.
@@ -80,7 +91,7 @@ leaving re-subscription to its callers.
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`MarketFeed`](market.rs#L51) | one market's events as they happen: logs filtered to the perp and its beacon, each decoded by [`decode_log`](../events/DESIGN.md) into the [`MarketEvent`](../events/DESIGN.md) the tape yields; nothing interpreted. `next_stamped` builds the [`TapeEvent`](../history/tape/DESIGN.md) a scan would have, through the tape's own constructor, so both tenses yield one row. The PoolManager's liquidity changes are not yet on the feed; a debt below | [`MarketFeed::subscribe`](market.rs#L62) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer's live cache folds each event into its view with the fold the tape takes; one that needs the pool's liquidity as well follows the lagged tail through the `History` handle. |
+| [`MarketFeed`](market.rs#L51) | one market's events as they happen: logs of the perp, the beacon active at each log and its current and retired withdrawal controllers, decoded by emitter into the [`MarketEvent`](../events/DESIGN.md) the tape yields; one of the market's own that will not decode is an error, never skipped. `next_stamped` builds the [`TapeEvent`](../history/tape/DESIGN.md) a scan would have. The PoolManager's logs are not on the feed; a debt below | [`MarketFeed::subscribe`](market.rs#L74) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer's live cache folds each event with the fold the tape takes; one that needs the pool's liquidity follows the lagged tail through `History`. |
 | [`BlockHeaderFeed`](block.rs#L38) | headers as they land: one header per block, in order | [`BlockHeaderFeed::subscribe`](block.rs#L44) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer, when it can afford the subscription, pushes each header's base fee into the chain reader. |
 | [`LiveTakerMarket`](taker.rs#L18), [`LiveTakerMarketPublisher`](taker.rs#L90) | a shared pool snapshot: published only when every read succeeded at one block hash; consumers see the latest and its currency | [`LiveTakerMarket::subscribe`](taker.rs#L37) from a [`MarketReader`](../client/DESIGN.md), which refreshes on each header; [`LiveTakerMarket::from_snapshot`](taker.rs#L27) from a [`PoolSnapshot`](../math/DESIGN.md) a caller reads itself | nothing in the crate. The strategy layer's taker quotes against `latest` in memory and checks `is_current` before acting, which is the feed shape for a value that is read rather than emitted. |
 
@@ -93,10 +104,9 @@ A subscription-backed feed's currency is subscriptions, and its cost is
 per event held open, not per read; the taker feed is read-backed and
 pays per refresh instead.
 
-- **`MarketFeed`** is one subscription: one log filter over two
-  addresses, the market and its beacon. Reading it costs nothing; every
-  event the market emits arrives whether or not anyone asked. The
-  consumer's per-read cost is zero, which is the point.
+- **`MarketFeed`** holds one scoped log filter over the market's addresses, including prior beacons and
+  controllers. Reading normally adds no RPC call. Widening the filter
+  after rotation costs a new subscription and a bounded backfill.
 - **`BlockHeaderFeed`** is one subscription billed per header on some
   providers. On a chain producing about four blocks a second that is on
   the order of 350,000 headers a day, and it once exhausted a monthly
@@ -121,7 +131,7 @@ pays per refresh instead.
   interpret it.
 - Sideways to [`history`](../history/DESIGN.md): the same vocabulary from
   the past. A consumer bootstraps from the tape, then follows the feed;
-  the two agree on every event they both saw.
+  the two agree on events that remain canonical.
 - To [`transport`](../transport/DESIGN.md): the WebSocket manager lives
   there; the feeds are subscriptions over it.
 - To [`client`](../client/DESIGN.md): the taker feed's publisher refreshes
@@ -163,16 +173,15 @@ pays per refresh instead.
 - **Re-subscription after reconnect is manual.** Every consumer writes
   the same loop; a subscription that remembers its filters and replays
   them on reconnect would remove the most common way a feed dies quietly.
-- **The market feed carries two of the tape's three addresses on the live
-  builds.** The perp and its beacon are one subscription; the PoolManager's
+- **The market feed does not carry the PoolManager.** The perp, its beacon
+  and its controller are one subscription; the PoolManager's
   liquidity changes for the market's pool, which `History::market_tape`
   carries, are not on the feed, so a fold that follows the feed after
   reading the tape misses the pool's liquidity. Putting them on the feed is either a
   second subscription, whose logs interleave with the first's inside a
   block and must be merged into chain order against a block watermark, or
   one subscription to the whole PoolManager, which is every pool on the
-  chain and is billed as such. Neither is built: the next contracts emit a
-  band's range, liquidity and every change to it on the perp's own events,
-  so after the cutover the feed's two addresses are the tape's two and the
-  gap closes by itself. Until then a fold that needs the pool's liquidity
-  live follows the lagged tail through the handle.
+  chain and is billed as such. Neither is built. A maker's range,
+  liquidity and every change to them are on the perp's own events, which
+  the feed carries, so only a fold over the pool's own liquidity changes
+  or its swaps follows the lagged tail through `History`.
