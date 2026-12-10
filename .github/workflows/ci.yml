@@ -60,11 +60,14 @@ jobs:
       - run: cargo test --locked --all-features --all-targets
       - run: cargo test --locked --all-features --doc
 
-  # V1 fork tests use the harness's public Arbitrum Sepolia RPC.
+  # V1 fork tests use the repository's Arbitrum Sepolia RPC secret.
   fork:
     runs-on: ubuntu-latest
     name: fork
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -74,7 +77,13 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Run Sepolia fork tests
+        env:
+          SEPOLIA_FORK_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
         run: |
+          if [ -z "$SEPOLIA_FORK_URL" ]; then
+            echo "::error::Set the ARBITRUM_SEPOLIA_RPC_URL repository secret to an Arbitrum Sepolia RPC URL."
+            exit 1
+          fi
           cargo test --locked --all-features --test 'v1_*_fork' --no-run
           for attempt in 1 2 3; do
             cargo test --locked --all-features --test 'v1_*_fork' -- --ignored && exit 0
