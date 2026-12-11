@@ -4,8 +4,7 @@
 //! taker is opened on it, and every read agrees with a raw `eth_call` of
 //! the `v1` binding at the same block. `get_positions_by_owner` asks
 //! `positionOwner`, so it finds the maker and the new taker and not the
-//! closed taker, whose owner the contract zeroes; the earlier builds'
-//! `ownerOf` walk on the same market finds nothing (map row 13, silent).
+//! closed taker, whose owner the contract zeroes.
 //!
 //! Requires `anvil` (from Foundry) and an Arbitrum Sepolia endpoint in
 //! `SEPOLIA_FORK_URL` (default: the public RPC).
@@ -17,18 +16,17 @@
 mod v1_fork;
 
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, B256, Bytes, I256, U256};
+use alloy::primitives::{Address, B256, I256, U256};
 use alloy::providers::{DynProvider, Provider};
 use alloy::sol_types::{SolError, SolValue};
 use perpcity_sdk::contracts::v1::{
-    AdjustMakerParams, AdjustTakerParams, OpenTakerParams, Position,
+    AdjustMakerParams, AdjustTakerParams, OpenTakerParams, Perp, Position,
 };
-use perpcity_sdk::contracts::{Perp as EarlierPerp, v1::Perp};
 use perpcity_sdk::errors::decode::try_extract_revert;
 use perpcity_sdk::{
-    Capacity, ChainReader, ContractError, Era, HftTransport, LUnits, MakerBand, MarketCapacity,
-    PerSide, PerpAtoms, PerpCityError, PositionRow, Side, StateAt, TickRange, TransportConfig,
-    UsdcAtoms, band_capacity_x64,
+    Capacity, ChainReader, ContractError, HftTransport, LUnits, MakerBand, MarketCapacity, PerSide,
+    PerpAtoms, PerpCityError, PositionRow, Side, StateAt, TickRange, TransportConfig, UsdcAtoms,
+    band_capacity_x64,
 };
 use serde_json::Value;
 
@@ -57,10 +55,9 @@ async fn position_reads_agree_with_the_v1_market() {
         .await
         .unwrap();
     let market = chain.market(m.perp);
-    assert_eq!(market.era().await.unwrap(), Era::V1);
 
     // What the contract says: the closed taker's owner is zero, the
-    // maker's is the dev wallet, and two ids were minted.
+    // maker's is the dev wallet, and two ids were opened.
     let provider = w.provider.clone();
     let raw = Perp::new(m.perp, &provider);
     assert_eq!(raw.positionOwner(m.maker_id).call().await.unwrap(), w.me);
@@ -68,27 +65,10 @@ async fn position_reads_agree_with_the_v1_market() {
         raw.positionOwner(m.taker_id).call().await.unwrap(),
         Address::ZERO
     );
-    let minted: u64 = raw.nextPosId().call().await.unwrap().try_into().unwrap();
-    assert_eq!(minted, 3, "ids 1 and 2");
+    let next_id: u64 = raw.nextPosId().call().await.unwrap().try_into().unwrap();
+    assert_eq!(next_id, 3, "ids 1 and 2");
 
-    // The earlier builds' calls on this market fail loudly: v1 has no
-    // `ownerOf`, and its three-word row does not decode as five.
-    let earlier = EarlierPerp::new(m.perp, &provider);
-    let owner_of = earlier.ownerOf(m.maker_id).call().await.unwrap_err();
-    let revert_data = match &owner_of {
-        alloy::contract::Error::TransportError(e) => {
-            e.as_error_resp().and_then(|resp| resp.as_revert_data())
-        }
-        _ => None,
-    };
-    println!("ownerOf on v1: {owner_of}; revert data {revert_data:?}");
-    // Anvil behaviour: the empty revert carries `0x` as its data, so the
-    // old walk takes it for a burned token. Nitro may attach no data,
-    // which the old walk fails on loudly instead.
-    assert_eq!(revert_data, Some(Bytes::new()), "anvil: an empty revert");
-    assert!(earlier.positions(m.maker_id).call().await.is_err());
-
-    // The walk: the two minted ids less the closed taker.
+    // The walk: the two opened ids less the closed taker.
     assert_eq!(
         market.get_positions_by_owner(w.me).await.unwrap(),
         vec![m.maker_id]
@@ -101,7 +81,6 @@ async fn position_reads_agree_with_the_v1_market() {
         &raw.positions(m.maker_id).call().await.unwrap(),
         "maker",
     );
-    assert!(row.stored_margin_ratios.is_none());
     let err = market.get_position(m.taker_id).await.unwrap_err();
     assert!(
         matches!(
@@ -114,7 +93,7 @@ async fn position_reads_agree_with_the_v1_market() {
 
     // The pinned reads against raw calls at the same block.
     let state = market.state_at_head().await.unwrap();
-    let ids: Vec<U256> = (1..minted).map(U256::from).collect();
+    let ids: Vec<U256> = (1..next_id).map(U256::from).collect();
     reads_agree_with_raw_calls(&state, &raw, &ids).await;
 
     // The closed taker is gone from every read; the maker is in each.
@@ -186,7 +165,7 @@ async fn position_reads_agree_with_the_v1_market() {
     let fits_close = |capacity: MarketCapacity| {
         MarketCapacity::fits_swap(
             Capacity::default(),
-            capacity.close_capacity.unwrap(),
+            capacity.close_capacity,
             Side::Short,
             size,
             size,
@@ -266,8 +245,8 @@ async fn position_reads_agree_with_the_v1_market() {
     };
     // The exact removal boundary, with a fraction, accepts; one X64 unit
     // below it reverts.
-    assert_ne!(contribution.short & U256::from(u64::MAX), U256::ZERO);
-    let boundary = (U256::from(interest.long.atoms()) << 64) + contribution.short;
+    assert_ne!(contribution.long & U256::from(u64::MAX), U256::ZERO);
+    let boundary = (U256::from(interest.long.atoms()) << 64) + contribution.long;
     let mut handles = Vec::new();
     for (long, fits) in [(boundary, true), (boundary - U256::ONE, false)] {
         set_depth(long).await.unwrap();
@@ -318,7 +297,7 @@ async fn position_reads_agree_with_the_v1_market() {
     // band exactly: only the clear-both-depths rule refuses it, and so does
     // the contract.
     let whole_band = band_capacity_x64(price, &band).unwrap();
-    set_depth((U256::from(interest.long.atoms()) << 64) + whole_band.short)
+    set_depth((U256::from(interest.long.atoms()) << 64) + whole_band.long)
         .await
         .unwrap();
     let _: Value = w.provider.raw_request("evm_mine".into(), ()).await.unwrap();
@@ -393,16 +372,15 @@ async fn position_reads_agree_with_the_v1_market() {
         "new taker",
     );
     assert_eq!(row.perp.atoms(), i128::from(NEW_TAKER_SIZE));
-    assert!(row.stored_margin_ratios.is_none());
     assert!(matches!(
         market.get_position(m.taker_id).await.unwrap_err(),
         PerpCityError::Contract(ContractError::PositionNotFound { .. })
     ));
 
     let state = market.state_at_head().await.unwrap();
-    let minted: u64 = raw.nextPosId().call().await.unwrap().try_into().unwrap();
+    let next_id: u64 = raw.nextPosId().call().await.unwrap().try_into().unwrap();
     let requested = [m.maker_id, m.taker_id, new_taker];
-    let previews = state.preview_positions(&requested).await.unwrap();
+    let previews = state.preview_positions(&requested).await;
     assert_eq!(
         previews.iter().map(|p| p.pos_id).collect::<Vec<_>>(),
         requested,
@@ -434,8 +412,8 @@ async fn position_reads_agree_with_the_v1_market() {
             );
         }
     }
-    assert_eq!(minted, 4, "ids 1 to 3");
-    let ids: Vec<U256> = (1..minted).map(U256::from).collect();
+    assert_eq!(next_id, 4, "ids 1 to 3");
+    let ids: Vec<U256> = (1..next_id).map(U256::from).collect();
     reads_agree_with_raw_calls(&state, &raw, &ids).await;
     let index = |id: U256| ids.iter().position(|&i| i == id).unwrap();
     let (rows, owners, bands) = tokio::join!(
@@ -457,18 +435,6 @@ async fn position_reads_agree_with_the_v1_market() {
     );
     assert!(state.maker_band(new_taker).await.unwrap().is_none());
     assert_eq!(*owners[maker].row.as_ref().unwrap(), Some(w.me));
-
-    // Map row 13, the silent case, on real v1.0.0 bytecode: the earlier
-    // builds' walk (`ownerOf` over `1..nextPosId`, an error with revert
-    // data taken for a burned token, an error without it propagated)
-    // finds neither live position.
-    assert!(
-        earlier_owner_of_walk(&earlier, minted, w.me)
-            .await
-            .unwrap()
-            .is_empty(),
-        "anvil: the old walk drops every v1 position silently"
-    );
 }
 
 /// The perp atoms of the new taker: after the fourteen W11 steps a
@@ -489,7 +455,6 @@ fn assert_row_is_raw(row: &PositionRow, raw: &Position, what: &str) {
     let packed =
         (U256::from(row.perp.atoms() as u128) << 128) | U256::from(row.usd.atoms() as u128);
     assert_eq!(packed, raw.delta.into_raw(), "{what}: delta");
-    assert!(row.stored_margin_ratios.is_none(), "{what}: ratios");
 }
 
 /// Every pinned read of `ids` on `state` against the raw `v1` call at the
@@ -534,32 +499,4 @@ async fn reads_agree_with_raw_calls(
         );
         println!("{pos_id}: row {single:?}, owner {expected_owner:?}, band {expected_band:?}");
     }
-}
-
-/// The earlier builds' `get_positions_by_owner` walk, as it was before
-/// `v1.0.0`: `ownerOf` for each id in `1..next_pos_id`; a revert with
-/// revert data is a burned token and skipped, an error with none is
-/// propagated. Keep it in step with `nft_owner` in `src/client/queries.rs`.
-async fn earlier_owner_of_walk(
-    earlier: &EarlierPerp::PerpInstance<&DynProvider>,
-    next_pos_id: u64,
-    owner: Address,
-) -> Result<Vec<U256>, alloy::contract::Error> {
-    let mut owned = Vec::new();
-    for id in 1..next_pos_id {
-        let pos_id = U256::from(id);
-        match earlier.ownerOf(pos_id).call().await {
-            Ok(holder) if holder == owner => owned.push(pos_id),
-            Ok(_) => {}
-            Err(alloy::contract::Error::TransportError(e))
-                if e.as_error_resp()
-                    .and_then(|resp| resp.as_revert_data())
-                    .is_none() =>
-            {
-                return Err(alloy::contract::Error::TransportError(e));
-            }
-            Err(_) => {}
-        }
-    }
-    Ok(owned)
 }

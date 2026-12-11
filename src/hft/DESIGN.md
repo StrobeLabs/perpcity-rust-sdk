@@ -107,20 +107,22 @@ above can be measured rather than asserted.
 |---|---|---|---|
 | [`NonceManager`](nonce.rs#L42), [`PendingTx`](nonce.rs#L25) | the account's nonce sequence: acquire is lock-free; every nonce handed out is tracked until resolved or failed | [`NonceManager::new`](nonce.rs#L51) from the chain's transaction count, once at sync | [`TxPipeline`](pipeline.rs#L125), which owns one and is its only caller. It is a separate type so that ownership of the sequence has one home and the pipeline's state machine sits above it. |
 | [`PipelineConfig`](pipeline.rs#L104) | the pipeline's limits: in-flight cap, stuck timeout | the caller; `Default` is the trading defaults | [`TxPipeline::new`](pipeline.rs#L146). |
-| [`TxPipeline`](pipeline.rs#L125) | preparing a send: `prepare` makes no RPC; a desynced sequence refuses sends until it can resync; every in-flight transaction is tracked by hash, and `is_in_flight` says whether its send still waits | [`TxPipeline::new`](pipeline.rs#L146) from a starting nonce and a [`PipelineConfig`](pipeline.rs#L104) | [`PerpClient`](../client/DESIGN.md), which holds one per signer, and whose `TxBuilder::send` is the only path that calls `prepare`, `record_submission`, `resolve` and the desync handling; `PerpClient::replace_v1_taker` only asks `is_in_flight`. One caller is the point: the execution model is enforced in one place. |
+| [`TxPipeline`](pipeline.rs#L125) | preparing a send: `prepare` makes no RPC; a desynced sequence refuses sends until it can resync; every in-flight transaction is tracked by hash, and `is_in_flight` says whether its send still waits | [`TxPipeline::new`](pipeline.rs#L146) from a starting nonce and a [`PipelineConfig`](pipeline.rs#L104) | [`PerpClient`](../client/DESIGN.md), which holds one per signer, and whose `TxBuilder::send` is the only path that calls `prepare`, `record_submission`, `resolve` and the desync handling; `V1::replace_taker` only asks `is_in_flight`. One caller is the point: the execution model is enforced in one place. |
 | [`PreparedTx`](pipeline.rs#L61) | nonce, fees and gas limit resolved locally; nothing sent | [`TxPipeline::prepare`](pipeline.rs#L162) | [`TxPipeline::record_submission`](pipeline.rs#L208), once the broadcast has a hash; between the two, `TxBuilder::send` signs exactly what it says. It carries the nonce so that a signing failure can hand it back. |
 | [`TxRequest`](pipeline.rs#L46) | what a send asks the pipeline for: destination, calldata, value, an optional limit, the urgency | the client's builder, from its parameters | [`TxPipeline::prepare`](pipeline.rs#L162). It exists so the pipeline never sees the client's types. |
 | [`InFlightTx`](pipeline.rs#L74) | a submitted transaction the pipeline tracks: its nonce, hash, fees and submission time | `record_submission`, which stores one per broadcast | [`TxPipeline`](pipeline.rs#L125), which holds them until resolved or failed and reads their fees and times for `prepare_bump` and the stuck check. |
 | [`BumpParams`](pipeline.rs#L89) | a replacement at the same nonce with higher fees | [`TxPipeline::prepare_bump`](pipeline.rs#L316), for a transaction stuck past the timeout | nothing in the crate yet; the client does not send bumps. See the debts. |
-| [`FeeCache`](gas.rs#L284) | the gas price: fees are computed from a cached base fee within its TTL; stale is an error, never a guess | [`FeeCache::new`](gas.rs#L295); filled through the chain reader's `set_base_fee` and `refresh_gas` | [`ChainReader`](../client/DESIGN.md), which holds one per chain so every client shares the base fee; [`TxPipeline::prepare`](pipeline.rs#L162), which reads it at send time. |
-| [`GasFees`](gas.rs#L267) | a max fee and a priority fee, scaled for an urgency | [`FeeCache::fees_for`](gas.rs#L356) | [`PreparedTx`](pipeline.rs#L61), as its fee fields. |
-| [`Urgency`](gas.rs#L254) | the fee multiplier a caller chooses, background to liquidation defence | the caller, per action | [`FeeCache::fees_for`](gas.rs#L356); [`TxBuilder::with_urgency`](../client/DESIGN.md); every trade on the client takes one, [`PerpClient::open_taker`](../client/DESIGN.md) among them. The strategy layer picks it per action, which is the one knob on price it has. |
+| [`FeeCache`](gas.rs#L262) | the gas price: fees are computed from a cached base fee within its TTL; stale is an error, never a guess | [`FeeCache::new`](gas.rs#L273); filled through the chain reader's `set_base_fee` and `refresh_gas` | [`ChainReader`](../client/DESIGN.md), which holds one per chain so every client shares the base fee; [`TxPipeline::prepare`](pipeline.rs#L162), which reads it at send time. |
+| [`GasFees`](gas.rs#L245) | a max fee and a priority fee, scaled for an urgency | [`FeeCache::fees_for`](gas.rs#L334) | [`PreparedTx`](pipeline.rs#L61), as its fee fields. |
+| [`Urgency`](gas.rs#L232) | the fee multiplier a caller chooses, background to liquidation defence | the caller, per action | [`FeeCache::fees_for`](gas.rs#L334); [`TxBuilder::with_urgency`](../client/DESIGN.md); every trade on the client takes one, [`PerpClient::open_taker`](../client/DESIGN.md) among them. The strategy layer picks it per action, which is the one knob on price it has. |
 | [`GasLimits`](gas.rs#L35) | fixed caps for calls whose cost is known, liquidation among them | constants | the liquidation probe on the market reader and the liquidation send on the client, by name, so the probe and the send use the same cap. Constants leave no signature, which is why this row draws no edge. |
-| [`GasLimitCache`](gas.rs#L156) | cached estimates per selector, evicted when disproved by an `OutOfGas` | [`GasLimitCache::new`](gas.rs#L177) | [`PerpClient`](../client/DESIGN.md), which holds one per signer and consults it in the simulation stage of a send before estimating. |
-| [`StateCache`](state_cache.rs#L115), [`CachedValue`](state_cache.rs#L40), [`CachedFees`](state_cache.rs#L57), [`CachedBounds`](state_cache.rs#L70), [`BalanceKey`](state_cache.rs#L103) | Entries expire by cache layer. Balances retain exact [`UsdcAtoms`](../units/DESIGN.md). Cached fees preserve the fixed rate or the V1 curve on conversion. | [`StateCache::new`](state_cache.rs#L131) from a [`StateCacheConfig`](state_cache.rs#L83) | [`ChainReader`](../client/DESIGN.md) holds the cache and invalidates entries on new blocks. Current market reads use it for fees, bounds, prices, funding and balances. |
-| [`StateCacheConfig`](state_cache.rs#L83) | the two TTLs | the caller; `Default` is 60 s and 2 s | [`StateCache::new`](state_cache.rs#L131). |
+| [`GasLimitCache`](gas.rs#L134) | cached estimates per selector, evicted when disproved by an `OutOfGas` | [`GasLimitCache::new`](gas.rs#L155) | [`PerpClient`](../client/DESIGN.md), which holds one per signer and consults it in the simulation stage of a send before estimating. |
+| [`StateCache`](state_cache.rs#L100), [`CachedValue`](state_cache.rs#L38), [`CachedBounds`](state_cache.rs#L55), [`BalanceKey`](state_cache.rs#L86) | Entries expire by cache layer. Balances retain exact [`UsdcAtoms`](../units/DESIGN.md). | [`StateCache::new`](state_cache.rs#L115) from a [`StateCacheConfig`](state_cache.rs#L66) | [`ChainReader`](../client/DESIGN.md) holds the cache and invalidates entries on new blocks. Current market reads use it for bounds, prices, funding and balances. |
+| [`StateCacheConfig`](state_cache.rs#L66) | the two TTLs | the caller; `Default` is 60 s and 2 s | [`StateCache::new`](state_cache.rs#L115). |
 | [`LatencyTracker`](latency.rs#L62), [`LatencyStats`](latency.rs#L38) | the measurement: fixed ring; percentiles over the window | [`LatencyTracker::new`](latency.rs#L77) | nothing in the crate. The strategy layer's runners record around their sends, which is how the zero-RPC claim is checked. |
 | [`PositionManager`](position_manager.rs#L201), [`ManagedPosition`](position_manager.rs#L69), [`TriggerType`](position_manager.rs#L45), [`TriggerAction`](position_manager.rs#L56) | trigger evaluation: one trigger per position per check, in a fixed precedence; the price is the caller's | [`PositionManager::new`](position_manager.rs#L207) | nothing in the crate, and the strategy layer has its own. See the debts. |
+
+The SDK caches mutable margin bounds by both market and module, because one module can serve several markets.
 
 ## Efficiency
 
@@ -133,7 +135,7 @@ This module's specification is a number: zero requests on the hot path.
 - **What fills the caches, and how often.** The base fee arrives from a
   header feed or a poller, once per block or per interval, not per send.
   A gas limit is estimated once per selector and reused until an
-  `OutOfGas` evicts it. The state cache holds fees and bounds for 60 s and
+  `OutOfGas` evicts it. The state cache holds margin bounds for 60 s and
   prices, funding and balances for 2 s, and a new block invalidates the
   fast layer whole.
 - **Synchronisation costs one request**, `eth_getTransactionCount`, at
@@ -181,20 +183,18 @@ This module's specification is a number: zero requests on the hot path.
 
 V1 trade gas grows with the number of initialized ticks in the utilization band and with the time since the last touch. A simulation at the head's own time can skip accrual if the last touch shares its timestamp.
 
-- Only a confirmed `v0.2.2` target uses the ordinary simulation. Every other send uses the head hash with overrides for the next block number and one second after the head's timestamp. V1 replacements use the same pin. An empty or reverted identity probe still uses the next block. A probe with no node answer stops the send.
+- The raw send and replacements simulate at the head hash with overrides for the next block number and one second after the head's timestamp.
 - Every simulation uses the same failure rule. Execution evidence or a refusal for insufficient funds, nonce too low, nonce too high, already known or intrinsic gas too low ends the simulation. A decoded revert retains its selector and class. An uncapped gas exhaustion or another inconclusive reply is transient `GasUnavailable`. Pinned sends and replacements get one retry at a fresh head. A failed initial head read also uses this retry.
 
-A capped call can need more gas if it reverts, runs out of gas, or fails the intrinsic gas check. For a fixed limit, run an uncapped call. Both calls use the same hash on the pinned path. If it passes, return `GasLimitTooLow`. A pinned cache hit preflights at the cached limit divided by the buffer, rounded up. If the cap can explain the failure, estimate without the cap at the same pin. A v0.2.2 cache hit uses the full cached limit and re-estimates after the same possible gas shortfalls.
+A capped call can need more gas if it reverts, runs out of gas, or fails the intrinsic gas check. For a fixed limit, run an uncapped call. Both calls use the same hash on the pinned path. If it passes, return `GasLimitTooLow`. A pinned cache hit preflights at the cached limit divided by the buffer, rounded up. If the cap can explain the failure, estimate without the cap at the same pin.
 
 The selector floors (`GasLimits::V1_*`) are minimums for the buffered estimate. Each covers at least 120% of the largest gas used or estimated at the mined block's time on the Sepolia fork trades, rounded up to 50,000. Anvil excludes Arbitrum's L1 data gas. Before switch-on, check that every read endpoint accepts next-block overrides. Set `SEPOLIA_FORK_URL` to each endpoint and run the ignored `a_public_node_runs_the_next_block` test to check both RPC methods.
 
 ## Accepted structure
 
 - **A cache and its entry convert both ways, which is what a cache is.**
-  `StateCache` takes a `CachedFees`, a `CachedBounds` or a balance's
-  `UsdcAtoms` (`put_balance`, `get_balance`) in and hands the same type
-  back, so the graph shows three cycles. The conversion is not mis-homed;
-  there is no conversion, only storage with an expiry. The reads in front
+  `StateCache` takes a `CachedBounds` or a balance's `UsdcAtoms`
+  (`put_balance`, `get_balance`) and returns the same type while it is fresh. The reads in front
   of the balance entry, `balance_of` and `get_usdc_balance`, hand on the
   same count, so a balance is never a float between the chain and its
   caller.
@@ -216,18 +216,15 @@ The selector floors (`GasLimits::V1_*`) are minimums for the buffered estimate. 
 
 ## Debts
 
-- **The cached fees and bounds duplicate the surface types field for
-  field.** `CachedFees` and `CachedBounds` hold the same four `f64` as
-  `Fees` and `Bounds` in [`client`](../client/DESIGN.md), with four identity
-  `From` impls between them, and the cycle the graph draws over those impls
-  is the usual conclusion holding: two types that want to be one. The
-  cache should hold the surface type.
+- **Cached bounds duplicate the surface type.** `CachedBounds` holds the
+  same fields as `Bounds` in [`client`](../client/DESIGN.md), linked by
+  two fieldwise `From` impls. The cache should hold the surface type.
 - **`BumpParams` is the strategy layer's and the table does not say so.**
   `prepare_bump` computes a replacement's fees and nothing in the crate
   sends one, so the type reads as a dead end rather than as part of the
-  surface a caller builds on. A `v1.0.0` trade must not be bumped with
+  surface a caller builds on. A trade must not be bumped with
   it: its calldata carries a deadline, so the same bytes signed again can
-  mine as `DeadlineExpired`. `PerpClient::replace_v1_taker` is that
+  mine as `DeadlineExpired`. `PerpClient::replace_taker` is that
   replacement, with a new deadline and its own fees; the pipeline only
   answers `is_in_flight` for it.
 - **`position_manager` is a bot's strategy state, not chain truth.** It

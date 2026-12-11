@@ -4,7 +4,7 @@
 //! The builders fix what a test does not care about, the fees of a swap
 //! or the shape of a settlement, so a fixture reads as the events it is
 //! about. Public under the `test-utils` feature, so a fold in a crate
-//! built on the replay is tested over the same rows and held to the same
+//! built on the tape is tested over the same rows and held to the same
 //! law.
 
 use std::fmt::Debug;
@@ -12,7 +12,7 @@ use std::fmt::Debug;
 use alloy::primitives::{Address, B256, U256};
 
 use crate::constants::Q96;
-use crate::events::{MakerSettle, MarketEvent, SwapInfo};
+use crate::events::{MarketEvent, V1Swap};
 use crate::history::fold::Fold;
 use crate::history::tape::TapeEvent;
 use crate::math::tick::get_sqrt_ratio_at_tick;
@@ -27,6 +27,7 @@ pub fn row(block: u64, log_index: u64, event: MarketEvent) -> TapeEvent {
     let mut tx_hash = B256::from(U256::from(block));
     tx_hash.0[0] = 0x7A;
     TapeEvent {
+        emitter: Address::ZERO,
         block_number: block,
         block_hash: hash_of(block),
         log_index,
@@ -46,29 +47,26 @@ pub fn per_side(long: u128, short: u128) -> PerSide<PerpAtoms> {
     PerSide::new(PerpAtoms::new(long), PerpAtoms::new(short))
 }
 
-/// A swap of `perp_delta` at `pool_price` for 40 USDC, with fixed fees:
-/// 70,000 to the pool, 10,000 each to the protocol and the creator, and
-/// `insurance_fee` to insurance, under a stated total of 100,000.
-pub fn swap(perp_delta: i128, pool_price: Price, insurance_fee: u128) -> SwapInfo {
-    SwapInfo {
+/// A swap of `perp_delta` at `pool_price` for 40 USDC, with fees that sum
+/// to their stated total of 100,000: 10,000 each to the protocol and the
+/// creator, `insurance_fee` to insurance and the rest to the pool; the fee
+/// fund takes the three shares that are not the pool's. Panics for an
+/// `insurance_fee` over 80,000, more than the fees leave.
+pub fn swap(perp_delta: i128, pool_price: Price, insurance_fee: u128) -> V1Swap {
+    V1Swap {
         perp_delta: PerpDelta::new(perp_delta),
         usd_delta: UsdcDelta::new(-40_000_000),
         pool_price,
         total_fee: UsdcDelta::new(100_000),
-        lp_fee: UsdcAtoms::new(70_000),
+        lp_fee: UsdcAtoms::new(
+            80_000u128
+                .checked_sub(insurance_fee)
+                .expect("insurance takes at most the 80,000 the fixed shares leave"),
+        ),
         protocol_fee: UsdcAtoms::new(10_000),
         creator_fee: UsdcAtoms::new(10_000),
         insurance_fee: UsdcAtoms::new(insurance_fee),
-    }
-}
-
-/// A maker's settlement: 1,000 of funding, utilization fees of 10 and 20,
-/// 30 in pool fees.
-pub fn settle() -> MakerSettle {
-    MakerSettle {
-        funding: UsdcDelta::new(1_000),
-        util_fees: PerSide::new(UsdcAtoms::new(10), UsdcAtoms::new(20)),
-        lp_fees: UsdcAtoms::new(30),
+        fee_fund_fee: UsdcAtoms::new(20_000 + insurance_fee),
     }
 }
 

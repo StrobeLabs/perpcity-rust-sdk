@@ -54,7 +54,7 @@ pub trait Fold: Default {
 /// point applied is refused and counted, never handed on. Chain order is
 /// the one assumption every sum in a fold rests on, and a driver that
 /// breaks it is counted rather than trusted, in release builds as in
-/// debug. Wrap any fold a driver feeds directly; `Replay` is one inside.
+/// debug. Wrap any fold a driver feeds directly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sequenced<F> {
     inner: F,
@@ -118,12 +118,6 @@ impl<F: Fold> Sequenced<F> {
     /// The fold behind the guard.
     pub fn inner(&self) -> &F {
         &self.inner
-    }
-
-    /// The fold behind the guard, to set what is not an event: a retention,
-    /// a configuration. Events go through [`accept`](Self::accept).
-    pub(crate) fn inner_mut(&mut self) -> &mut F {
-        &mut self.inner
     }
 
     /// The fold behind the guard, the guard dropped.

@@ -1,23 +1,22 @@
-//! The position reads' dispatch on each real chain (plan U4): the pool
-//! key's hook against [`ChainDeployments::ARBITRUM`] on chain 42161 and
-//! [`ChainDeployments::ARBITRUM_SEPOLIA`] on 421614. The zero hook and the
-//! chain's `v0.2.2` hook read the earlier builds' shape and `ownerOf`; the
-//! chain's `v1.0.0` hook reads the `v1.0.0` shape and `positionOwner`; any
-//! other hook, the other chain's hooks included, is `UnknownBuild` with
-//! nothing read after the pool key.
+//! The position reads' dispatch on each real chain: the pool key's hook
+//! against [`ChainDeployments::ARBITRUM`] on chain 42161 and
+//! [`ChainDeployments::ARBITRUM_SEPOLIA`] on 421614. A registered market
+//! reads the rows and `positionOwner`; any other hook, the other chain's
+//! and the zero hook included, is `UnknownBuild` with nothing read after
+//! the pool key.
 
-use alloy::primitives::{Address, U256, address};
+use alloy::primitives::{Address, U256};
 use alloy::sol_types::SolCall;
 
-use crate::contracts::{Perp, v1};
+use crate::contracts::v1::{Perp, PerpGuardHook};
 use crate::errors::{ContractError, PerpCityError, Result};
 use crate::math::range::{MakerBand, TickRange};
 use crate::units::{LUnits, UsdcAtoms};
 
-use super::mock::{self, POOL_ID, Rpc, ok_row, returns, v1_maker_words, v1_position_words};
+use super::mock::{self, Rpc, ok_row, returns};
 use super::state::PositionRow;
 use super::{
-    ARBITRUM_CHAIN_ID, ARBITRUM_SEPOLIA_CHAIN_ID, ChainDeployments, Era, MarketReader, PerpClient,
+    ARBITRUM_CHAIN_ID, ARBITRUM_SEPOLIA_CHAIN_ID, ChainDeployments, MarketReader, PerpClient,
 };
 
 const HOLDER: Address = Address::repeat_byte(0xaa);
@@ -25,73 +24,23 @@ const ID: U256 = U256::ONE;
 const MARGIN: u128 = 5_000_000;
 const TIMESTAMP: u64 = 1_700_000_000;
 
-/// The row and owner shape a known build reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    /// Build `58b42b7` and `v0.2.2`: the five-word `Position`, the ten-word
-    /// `Maker`, the NFT's `ownerOf`.
-    Earlier,
-    /// `v1.0.0`: the three-word `Position`, the seven-word `Maker`,
-    /// `positionOwner`.
-    V1,
+fn position() -> Vec<u8> {
+    returns::<Perp::positionsCall>(&mock::position_with(-400_000, 9_000_000, MARGIN, 0))
 }
 
-impl Shape {
-    fn of(era: Era) -> Self {
-        match era {
-            Era::Legacy | Era::Upgradeable => Self::Earlier,
-            Era::V1 => Self::V1,
-        }
-    }
-
-    fn position(self) -> Vec<u8> {
-        match self {
-            Self::Earlier => returns::<Perp::positionsCall>(&mock::position(MARGIN)),
-            Self::V1 => v1_position_words(-400_000, 9_000_000, MARGIN, 0),
-        }
-    }
-
-    fn owner(self) -> Vec<u8> {
-        match self {
-            Self::Earlier => returns::<Perp::ownerOfCall>(&HOLDER),
-            Self::V1 => returns::<v1::Perp::positionOwnerCall>(&HOLDER),
-        }
-    }
-
-    fn maker(self) -> Vec<u8> {
-        match self {
-            Self::Earlier => returns::<Perp::makerDetailsCall>(&mock::maker(-600, 1_200, 7)),
-            Self::V1 => v1_maker_words(-600, 1_200, 7),
-        }
-    }
-
-    fn owner_selector(self) -> [u8; 4] {
-        match self {
-            Self::Earlier => Perp::ownerOfCall::SELECTOR,
-            Self::V1 => v1::Perp::positionOwnerCall::SELECTOR,
-        }
-    }
-
-    fn pool_id_selector(self) -> [u8; 4] {
-        match self {
-            Self::Earlier => Perp::POOL_IDCall::SELECTOR,
-            Self::V1 => v1::Perp::poolIdCall::SELECTOR,
-        }
-    }
-
-    /// A row of this shape: the margin read, and the stored ratios only on
-    /// the earlier builds.
-    fn check_row(self, row: PositionRow) {
-        assert_eq!(row.margin, UsdcAtoms::new(MARGIN));
-        assert_eq!(
-            row.stored_margin_ratios.is_some(),
-            self == Self::Earlier,
-            "{self:?}"
-        );
-    }
+fn owner() -> Vec<u8> {
+    returns::<Perp::positionOwnerCall>(&HOLDER)
 }
 
-/// Every position read this PR dispatches by build.
+fn maker() -> Vec<u8> {
+    returns::<Perp::makerDetailsCall>(&mock::maker(-600, 1_200, 7))
+}
+
+fn check_row(row: PositionRow) {
+    assert_eq!(row.margin, UsdcAtoms::new(MARGIN));
+}
+
+/// Every position read that is refused for a build the crate does not serve.
 #[derive(Debug, Clone, Copy)]
 enum Read {
     GetPosition,
@@ -118,59 +67,55 @@ impl Read {
         !matches!(self, Self::GetPosition | Self::GetPositionsByOwner)
     }
 
-    /// The answers to the read's own calls, in `shape`.
-    fn answer(self, rpc: &Rpc, shape: Shape) {
+    /// The answers to the read's own calls.
+    fn answer(self, rpc: &Rpc) {
         match self {
-            Self::GetPosition | Self::Position | Self::Positions if shape == Shape::V1 => {
-                rpc.aggregate3(vec![ok_row(shape.position()), ok_row(shape.owner())])
+            Self::GetPosition | Self::Position | Self::Positions => {
+                rpc.aggregate3(vec![ok_row(position()), ok_row(owner())])
             }
-            Self::GetPosition | Self::Position => rpc.raw(&shape.position()),
             Self::GetPositionsByOwner => {
+                rpc.block(92, TIMESTAMP);
                 rpc.call::<Perp::nextPosIdCall>(&U256::from(2u8));
-                rpc.raw(&shape.owner());
+                rpc.aggregate3(vec![ok_row(owner())]);
             }
-            Self::Positions => rpc.aggregate3(vec![ok_row(shape.position())]),
-            Self::Owners => rpc.aggregate3(vec![ok_row(shape.owner())]),
-            Self::MakerBand => rpc.raw(&shape.maker()),
-            Self::MakerBands => rpc.aggregate3(vec![ok_row(shape.maker())]),
+            Self::Owners => rpc.aggregate3(vec![ok_row(owner())]),
+            Self::MakerBand => rpc.raw(&maker()),
+            Self::MakerBands => rpc.aggregate3(vec![ok_row(maker())]),
         }
     }
 
-    /// The selectors of the read's own calls in `shape`.
-    fn selectors(self, shape: Shape) -> Vec<[u8; 4]> {
+    /// The selectors of the read's own calls.
+    fn selectors(self) -> Vec<[u8; 4]> {
         match self {
-            Self::GetPosition | Self::Position | Self::Positions => {
-                if shape == Shape::V1 {
-                    vec![Perp::positionsCall::SELECTOR, shape.owner_selector()]
-                } else {
-                    vec![Perp::positionsCall::SELECTOR]
-                }
-            }
-            Self::GetPositionsByOwner => {
-                vec![Perp::nextPosIdCall::SELECTOR, shape.owner_selector()]
-            }
-            Self::Owners => vec![shape.owner_selector()],
+            Self::GetPosition | Self::Position | Self::Positions => vec![
+                Perp::positionsCall::SELECTOR,
+                Perp::positionOwnerCall::SELECTOR,
+            ],
+            Self::GetPositionsByOwner => vec![
+                Perp::nextPosIdCall::SELECTOR,
+                Perp::positionOwnerCall::SELECTOR,
+            ],
+            Self::Owners => vec![Perp::positionOwnerCall::SELECTOR],
             Self::MakerBand | Self::MakerBands => vec![Perp::makerDetailsCall::SELECTOR],
         }
     }
 
     /// Runs the read for [`ID`]; each id's outcome, its value checked
-    /// against `shape` when it is a value.
-    async fn run(self, market: &MarketReader, shape: Option<Shape>) -> Vec<Result<()>> {
+    /// when it is a value.
+    async fn run(self, market: &MarketReader) -> Vec<Result<()>> {
         let state = if self.is_pinned() {
             Some(market.state_at(92).await.unwrap())
         } else {
             None
         };
         let state = || state.as_ref().unwrap();
-        let shape = || shape.unwrap();
         let band = Some(MakerBand::new(
             TickRange::new(-600, 1_200).unwrap(),
             LUnits::new(7),
         ));
         match self {
             Self::GetPosition => {
-                vec![market.get_position(ID).await.map(|r| shape().check_row(r))]
+                vec![market.get_position(ID).await.map(check_row)]
             }
             Self::GetPositionsByOwner => vec![
                 market
@@ -179,18 +124,13 @@ impl Read {
                     .map(|ids| assert_eq!(ids, [ID])),
             ],
             Self::Position => {
-                vec![
-                    state()
-                        .position(ID)
-                        .await
-                        .map(|r| shape().check_row(r.unwrap())),
-                ]
+                vec![state().position(ID).await.map(|r| check_row(r.unwrap()))]
             }
             Self::Positions => state()
                 .positions(&[ID])
                 .await
                 .into_iter()
-                .map(|o| o.row.map(|r| shape().check_row(r.unwrap())))
+                .map(|o| o.row.map(|r| check_row(r.unwrap())))
                 .collect(),
             Self::Owners => state()
                 .owners(&[ID])
@@ -209,67 +149,50 @@ impl Read {
     }
 }
 
-/// One chain's hook cases: each hook and the build it must name, `None`
-/// for an unknown build.
-fn hook_cases(chain: &ChainDeployments, other: &ChainDeployments) -> [(Address, Option<Era>); 6] {
+/// One chain's hook cases: each hook, and whether the chain serves it.
+fn hook_cases(chain: &ChainDeployments, other: &ChainDeployments) -> [(Address, bool); 4] {
     [
-        (Address::ZERO, Some(Era::Legacy)),
-        (chain.v022_perp_guard_hook, Some(Era::Upgradeable)),
-        (chain.v1_perp_guard_hook, Some(Era::V1)),
-        (other.v1_perp_guard_hook, None),
-        (other.v022_perp_guard_hook, None),
-        (Address::repeat_byte(0x0e), None),
+        (chain.v1_perp_guard_hook, true),
+        (other.v1_perp_guard_hook, false),
+        (Address::ZERO, false),
+        (Address::repeat_byte(0x0e), false),
     ]
 }
 
 /// Builds a client on `chain`, names `hook` in the pool key, and runs
-/// `read` on it: the earlier builds' shape for the zero and `v0.2.2`
-/// hooks, the `v1.0.0` shape for the `v1.0.0` hook, and for any other
-/// hook the typed refusal after the pool key and no other call.
-async fn check(
-    chain: ChainDeployments,
-    chain_id: u64,
-    hook: Address,
-    era: Option<Era>,
-    read: Read,
-) {
+/// `read` on it: the rows for the chain's own guard hook, and for any
+/// other hook the typed refusal after the pool key and no other call.
+async fn check(chain: ChainDeployments, chain_id: u64, hook: Address, served: bool, read: Read) {
     let case = format!("chain {chain_id}, hook {hook}, {read:?}");
     let (client, rpc): (PerpClient, Rpc) = mock::client_on(chain, chain_id);
     if read.is_pinned() {
         rpc.block(92, TIMESTAMP);
     }
     rpc.call::<Perp::poolKeyCall>(&mock::pool_key_with_hook(30, hook));
-    let shape = era.map(Shape::of);
-    if let Some(shape) = shape {
-        match shape {
-            Shape::Earlier => rpc.call::<Perp::POOL_IDCall>(&POOL_ID),
-            Shape::V1 => rpc.call::<v1::Perp::poolIdCall>(&POOL_ID),
-        }
-        read.answer(&rpc, shape);
+    if served {
+        rpc.registration(mock::PERP);
+        read.answer(&rpc);
     }
 
-    let outcomes = read.run(client.market(), shape).await;
+    let outcomes = read.run(client.market()).await;
     assert_eq!(outcomes.len(), 1, "{case}");
     let mut expected = vec![Perp::poolKeyCall::SELECTOR];
-    match shape {
-        Some(shape) => {
-            for outcome in &outcomes {
-                assert!(outcome.is_ok(), "{case}: {outcome:?}");
-            }
-            expected.push(shape.pool_id_selector());
-            expected.extend(read.selectors(shape));
+    if served {
+        for outcome in &outcomes {
+            assert!(outcome.is_ok(), "{case}: {outcome:?}");
         }
-        None => {
-            for outcome in outcomes {
-                assert!(
-                    matches!(
-                        outcome,
-                        Err(PerpCityError::Contract(ContractError::UnknownBuild { perp, hook: named }))
-                            if perp == mock::PERP && named == hook
-                    ),
-                    "{case}: {outcome:?}"
-                );
-            }
+        expected.push(PerpGuardHook::perpsCall::SELECTOR);
+        expected.extend(read.selectors());
+    } else {
+        for outcome in outcomes {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(PerpCityError::Contract(ContractError::UnknownBuild { perp, hook: named }))
+                        if perp == mock::PERP && named == hook
+                ),
+                "{case}: {outcome:?}"
+            );
         }
     }
     assert_eq!(rpc.selectors(), expected, "{case}");
@@ -277,25 +200,17 @@ async fn check(
 }
 
 #[tokio::test]
-async fn every_position_read_dispatches_by_each_real_chain_s_hooks() {
+async fn every_position_read_is_served_for_the_chain_s_own_hook_alone() {
     let one = ChainDeployments::ARBITRUM;
     let sepolia = ChainDeployments::ARBITRUM_SEPOLIA;
-    assert_eq!(
-        one.v022_perp_guard_hook,
-        address!("561Ae0C8d4f3AeeaeB92Fa892281A4dA97De0AA0")
-    );
-    assert_eq!(
-        sepolia.v022_perp_guard_hook,
-        address!("f03fF5e350EA455B452a83ef89a3bcbcD6F98aa0")
-    );
     for (chain, chain_id, other) in [
         (one, ARBITRUM_CHAIN_ID, sepolia),
         (sepolia, ARBITRUM_SEPOLIA_CHAIN_ID, one),
     ] {
-        for (hook, era) in hook_cases(&chain, &other) {
-            assert_eq!(chain.era_of(hook), era, "chain {chain_id}, hook {hook}");
+        for (hook, served) in hook_cases(&chain, &other) {
+            assert_eq!(chain.serves(hook), served, "chain {chain_id}, hook {hook}");
             for read in Read::ALL {
-                check(chain, chain_id, hook, era, read).await;
+                check(chain, chain_id, hook, served, read).await;
             }
         }
     }

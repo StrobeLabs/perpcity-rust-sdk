@@ -4,46 +4,46 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use alloy::contract::Error as CallError;
 use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::network::Ethereum;
-use alloy::primitives::{Address, Bytes, U256};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::{Empty, MulticallBuilder, Provider, RootProvider};
-use alloy::rpc::client::RpcClient;
+use alloy::rpc::client::{BatchRequest, RpcClient};
 use alloy::rpc::types::{BlockOverrides, TransactionRequest};
 use alloy::sol_types::{SolCall, SolValue};
 use alloy::transports::{BoxTransport, RpcError, TransportError};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{MULTICALL3, SNAPSHOT_BLOCK_LAG};
-use crate::contracts::{IBeacon, IERC20, IMulticall3, v1};
+use crate::contracts::{IERC20, IMulticall3, v1};
 use crate::convert::price_x96_to_f64;
 use crate::errors::decode::decode_revert;
 use crate::errors::{ContractError, PerpCityError, Result, TransactionError, ValidationError};
 use crate::hft::gas::FeeCache;
 use crate::hft::state_cache::{BalanceKey, StateCache, StateCacheConfig};
-use crate::history::History;
+use crate::history::{History, TapeAddresses};
 use crate::math::BlockContext;
 use crate::math::pricing::PricePair;
-use crate::storage::{perp_emas_slot, stored_emas, v1_perp_emas_slot};
+use crate::storage::{stored_emas, v1_perp_emas_slot};
 use crate::transport::provider::HftTransport;
 use crate::units::UsdcAtoms;
 
-use super::queries::{CachedMarket, Era};
+use super::market::market_read_error;
 use super::transactions::{classify_simulation_failure, preflight_request, simulation_failure};
 use super::{
     ARBITRUM_CHAIN_ID, ARBITRUM_POOL_MANAGER, ARBITRUM_SEPOLIA_CHAIN_ID,
     ARBITRUM_SEPOLIA_POOL_MANAGER, ARBITRUM_SEPOLIA_USDC, ARBITRUM_SEPOLIA_V1_PERP_FACTORY,
-    ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK, ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL,
-    ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK, ARBITRUM_USDC, ARBITRUM_V1_PERP_FACTORY,
-    ARBITRUM_V1_PERP_GUARD_HOOK, ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL,
-    ARBITRUM_V022_PERP_GUARD_HOOK, DEFAULT_GAS_TTL_MS, DEFAULT_PRIORITY_FEE, now_ms, now_secs,
+    ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK, ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
+    ARBITRUM_SEPOLIA_V1_PERP_IMPL, ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_USDC,
+    ARBITRUM_V1_PERP_FACTORY, ARBITRUM_V1_PERP_FACTORY_BLOCK, ARBITRUM_V1_PERP_GUARD_HOOK,
+    ARBITRUM_V1_PERP_IMPL, ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL, DEFAULT_GAS_TTL_MS,
+    DEFAULT_PRIORITY_FEE, now_ms, now_secs,
 };
 
-/// The addresses every market on a chain shares, and the guard hook that
-/// names each hooked build's pools, by which a market's [`Era`] is read
-/// ([`Self::era_of`]).
+/// The shared addresses of a chain's deployment. Its guard registers each market by pool id.
 ///
-/// A chain with no deployment of a build holds `Address::ZERO` for its
+/// A chain with no deployment holds `Address::ZERO` for its
 /// addresses, which no hooked pool names. An address is one chain's: the
 /// same address is another contract on the other chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,12 +53,19 @@ pub struct ChainDeployments {
     /// The Uniswap V4 `PoolManager` every market's pool lives in (see
     /// `ARBITRUM_POOL_MANAGER` / `ARBITRUM_SEPOLIA_POOL_MANAGER`).
     pub pool_manager: Address,
-    /// The `PerpGuardHook` in every `v0.2.2-upgradeable` pool.
-    pub v022_perp_guard_hook: Address,
     /// The `PerpGuardHook` in every `v1.0.0` pool.
     pub v1_perp_guard_hook: Address,
     /// The `v1.0.0` `PerpFactory`.
     pub v1_perp_factory: Address,
+    /// The block that created the factory, where a market's configuration
+    /// history starts at the earliest. Zero, the default when loading older
+    /// serialized deployments, scans from genesis.
+    #[serde(default)]
+    pub v1_perp_factory_block: u64,
+    /// The expected ERC-1967 Perp implementation when increasing USDC allowance.
+    /// A zero address disables new approvals.
+    #[serde(default)]
+    pub v1_perp_impl: Address,
     /// The `v1.0.0` `WithdrawalController` implementation, which each
     /// market's own controller clones.
     pub v1_withdrawal_controller_impl: Address,
@@ -66,42 +73,32 @@ pub struct ChainDeployments {
 
 impl ChainDeployments {
     /// Arbitrum One: Circle USDC, the mainnet `PoolManager`, and the
-    /// `v0.2.2` and `v1.0.0` deployments.
+    /// `v1.0.0` deployment.
     pub const ARBITRUM: Self = Self {
         usdc: ARBITRUM_USDC,
         pool_manager: ARBITRUM_POOL_MANAGER,
-        v022_perp_guard_hook: ARBITRUM_V022_PERP_GUARD_HOOK,
         v1_perp_guard_hook: ARBITRUM_V1_PERP_GUARD_HOOK,
         v1_perp_factory: ARBITRUM_V1_PERP_FACTORY,
+        v1_perp_factory_block: ARBITRUM_V1_PERP_FACTORY_BLOCK,
+        v1_perp_impl: ARBITRUM_V1_PERP_IMPL,
         v1_withdrawal_controller_impl: ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL,
     };
 
     /// Arbitrum Sepolia: the deployment's test USDC, the testnet
-    /// `PoolManager`, the `v0.2.2` rehearsal factory's hook and the
-    /// `v1.0.0` deployment.
+    /// `PoolManager` and the `v1.0.0` deployment.
     pub const ARBITRUM_SEPOLIA: Self = Self {
         usdc: ARBITRUM_SEPOLIA_USDC,
         pool_manager: ARBITRUM_SEPOLIA_POOL_MANAGER,
-        v022_perp_guard_hook: ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK,
         v1_perp_guard_hook: ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
         v1_perp_factory: ARBITRUM_SEPOLIA_V1_PERP_FACTORY,
+        v1_perp_factory_block: ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK,
+        v1_perp_impl: ARBITRUM_SEPOLIA_V1_PERP_IMPL,
         v1_withdrawal_controller_impl: ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL,
     };
 
-    /// The era of a market on this chain whose pool key names `hooks`: no
-    /// hook is build `58b42b7`, this chain's `v1.0.0` or `v0.2.2` guard
-    /// hook is that build, and any other hook is a build the SDK does not
-    /// know (`None`), never a guess.
-    pub fn era_of(&self, hooks: Address) -> Option<Era> {
-        if hooks == Address::ZERO {
-            Some(Era::Legacy)
-        } else if hooks == self.v1_perp_guard_hook {
-            Some(Era::V1)
-        } else if hooks == self.v022_perp_guard_hook {
-            Some(Era::Upgradeable)
-        } else {
-            None
-        }
+    /// Whether `hooks` is the configured guard. Market admission also checks its pool registration.
+    pub fn serves(&self, hooks: Address) -> bool {
+        hooks != Address::ZERO && hooks == self.v1_perp_guard_hook
     }
 }
 
@@ -141,13 +138,12 @@ struct Inner {
     /// One history handle for the reader's lifetime, so the learned
     /// `eth_getLogs` width and the scan counters carry across calls.
     history: History<RootProvider<Ethereum>>,
+    /// Per-market controller history and its canonical block hash.
+    inventories: Mutex<HashMap<Address, (B256, TapeAddresses)>>,
     /// Base-fee cache, updated from block headers.
     fees: Mutex<FeeCache>,
     /// TTL cache over on-chain reads, keyed per market and per holder.
     state: Mutex<StateCache>,
-    /// Deployment-fixed values. An identity is cached before a pool ID
-    /// is needed, and an immutables read fills in the ID.
-    markets: Mutex<HashMap<Address, CachedMarket>>,
 }
 
 impl fmt::Debug for ChainReader {
@@ -201,9 +197,10 @@ impl ChainReader {
         deployments: ChainDeployments,
         chain_id: u64,
     ) -> Self {
-        let history = History::new(provider.clone());
+        let history = History::new(provider.clone()).with_deployments(deployments);
         Self {
             inner: Arc::new(Inner {
+                inventories: Mutex::default(),
                 provider,
                 transport,
                 chain_id,
@@ -211,7 +208,6 @@ impl ChainReader {
                 history,
                 fees: Mutex::new(FeeCache::new(DEFAULT_GAS_TTL_MS, DEFAULT_PRIORITY_FEE)),
                 state: Mutex::new(StateCache::new(StateCacheConfig::default())),
-                markets: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -263,6 +259,18 @@ impl ChainReader {
         &self.inner.history
     }
 
+    pub(super) fn cached_inventory(&self, market: Address) -> Option<(B256, TapeAddresses)> {
+        self.inner.inventories.lock().unwrap().get(&market).cloned()
+    }
+
+    pub(super) fn cache_inventory(&self, hash: B256, addresses: &TapeAddresses) {
+        self.inner
+            .inventories
+            .lock()
+            .unwrap()
+            .insert(addresses.perp, (hash, addresses.clone()));
+    }
+
     /// The base-fee cache, for the send path.
     pub(super) fn fee_cache(&self) -> &Mutex<FeeCache> {
         &self.inner.fees
@@ -271,11 +279,6 @@ impl ChainReader {
     /// The state cache, for the market reads.
     pub(super) fn state_cache(&self) -> &Mutex<StateCache> {
         &self.inner.state
-    }
-
-    /// The per-market immutables, for the market reads.
-    pub(super) fn market_cache(&self) -> &Mutex<HashMap<Address, CachedMarket>> {
-        &self.inner.markets
     }
 
     // ── Gas ──────────────────────────────────────────────────────────
@@ -350,6 +353,7 @@ impl ChainReader {
 
     /// Invalidate all cached state.
     pub fn invalidate_all_cache(&self) {
+        self.inner.inventories.lock().unwrap().clear();
         self.inner.state.lock().unwrap().invalidate_all();
     }
 
@@ -387,6 +391,37 @@ impl ChainReader {
             .unwrap()
             .put_balance(key, balance, now_ts);
         Ok(balance)
+    }
+
+    /// Two interface views in one RPC batch. Each eth_call reaches the module from the
+    /// Perp, which a Multicall3 subcall cannot preserve.
+    pub(super) async fn call_pair<A: SolCall, B: SolCall>(
+        &self,
+        from: Address,
+        block: BlockId,
+        a: (Address, A),
+        b: (Address, B),
+    ) -> Result<(A::Return, B::Return)> {
+        let request = |target, data: Vec<u8>| {
+            (
+                TransactionRequest::default()
+                    .from(from)
+                    .to(target)
+                    .input(data.into()),
+                block,
+            )
+        };
+        let client = self.provider().client();
+        let mut batch = BatchRequest::new(client);
+        let first = batch.add_call::<_, Bytes>("eth_call", &request(a.0, a.1.abi_encode()))?;
+        let second = batch.add_call::<_, Bytes>("eth_call", &request(b.0, b.1.abi_encode()))?;
+        batch.send().await?;
+        let (first, second) = tokio::try_join!(first, second)
+            .map_err(|error| market_read_error(CallError::from(error).into()))?;
+        Ok((
+            A::abi_decode_returns_validate(&first).map_err(CallError::from)?,
+            B::abi_decode_returns_validate(&second).map_err(CallError::from)?,
+        ))
     }
 
     /// An address's USDC and ETH in one `eth_call`: a Multicall3 bundle of
@@ -500,8 +535,7 @@ impl ChainReader {
     /// The beacon's `index()` at `block`, exact in X96; a zero index is a
     /// broken beacon, not a price.
     pub(super) async fn index_x96_at(&self, beacon: Address, block: BlockId) -> Result<U256> {
-        let contract = IBeacon::new(beacon, &self.inner.provider);
-        let index_x96: U256 = contract.index().block(block).call().await?;
+        let (index_x96, _updated_at) = self.v1_index_at(beacon, block).await?;
 
         if index_x96.is_zero() {
             return Err(ValidationError::InvalidPrice {
@@ -512,19 +546,13 @@ impl ChainReader {
         Ok(index_x96)
     }
 
-    /// The market's stored EMA pair at `block`, from its storage slot: the
-    /// one read both earlier builds answer, since `v0.2.2` has no `emas()`.
+    /// The market's stored EMA pair at `block`, from its storage slot (23):
+    /// the contract has no `emas()` view.
     ///
     /// A transport failure is a typed, transient
     /// [`ContractError::StorageReadFailed`]; the node's own answer stays a
     /// response error so the caller's pinned-read mapping can name the
     /// block it is about.
-    pub(super) async fn stored_emas_at(&self, perp: Address, block: BlockId) -> Result<PricePair> {
-        self.emas_word_at(perp, perp_emas_slot(), block).await
-    }
-
-    /// [`Self::stored_emas_at`] on a `v1.0.0` market, whose pair is at
-    /// slot 23 and which has no `emas()` view either.
     pub(super) async fn v1_stored_emas_at(
         &self,
         perp: Address,
@@ -675,41 +703,39 @@ impl ChainReader {
     /// returns no head block or the read fails.
     pub(super) async fn next_block(&self) -> std::result::Result<NextBlock, TransactionError> {
         let head = self
-            .inner
-            .provider
-            .get_block_by_number(BlockNumberOrTag::Latest)
+            .head_block()
             .await
             .map_err(|error| TransactionError::GasUnavailable {
                 reason: format!("could not read the head: {error}"),
-            })?
-            .ok_or_else(|| TransactionError::GasUnavailable {
-                reason: "the endpoint returned no head block".into(),
             })?;
-        Ok(NextBlock {
-            head: BlockContext {
-                number: head.header.number,
-                hash: head.header.hash,
-                timestamp: head.header.timestamp,
-            },
+        Ok(NextBlock { head })
+    }
+
+    pub(super) async fn head_block(&self) -> Result<BlockContext> {
+        let block = self
+            .provider()
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .await?
+            .ok_or(ContractError::HeadUnavailable)?;
+        Ok(BlockContext {
+            number: block.header.number,
+            hash: block.header.hash,
+            timestamp: block.header.timestamp,
         })
     }
 
-    /// Estimate gas with the block overrides when a head is pinned.
+    /// Estimate gas at the pinned head with the next block's overrides.
     pub(super) async fn estimate_gas_in(
         &self,
         tx: TransactionRequest,
-        next: Option<NextBlock>,
+        next: NextBlock,
     ) -> std::result::Result<u64, TransportError> {
-        let estimate = self.inner.provider.estimate_gas(tx);
-        match next {
-            None => estimate.await,
-            Some(next) => {
-                estimate
-                    .block(next.state())
-                    .with_block_overrides(next.overrides())
-                    .await
-            }
-        }
+        self.inner
+            .provider
+            .estimate_gas(tx)
+            .block(next.state())
+            .with_block_overrides(next.overrides())
+            .await
     }
 
     /// Run a preflight with the block overrides when a head is pinned.
@@ -911,7 +937,7 @@ mod tests {
         let gas = chain
             .estimate_gas_in(
                 preflight_request(Address::ZERO, probe, &Bytes::new(), 0, None),
-                Some(next),
+                next,
             )
             .await
             .unwrap();
@@ -1040,49 +1066,33 @@ mod tests {
         assert_eq!(deployments, recovered);
     }
 
-    /// The one rule, on each known chain: no hook is `Legacy`, the chain's
-    /// `v1.0.0` hook is `V1`, its `v0.2.2` hook is `Upgradeable`, and any
-    /// other hook is unknown. A hook is one chain's: the other chain's
-    /// hooks are unknown here.
+    /// The one rule, on each known chain: the chain's `v1.0.0` guard hook
+    /// is served and nothing else is, a hookless pool included. A hook is
+    /// one chain's: the other chain's is not served here.
     #[test]
-    fn the_era_is_the_chain_s_hook() {
+    fn a_chain_serves_its_own_guard_hook_alone() {
         let one = ChainDeployments::ARBITRUM;
         let sepolia = ChainDeployments::ARBITRUM_SEPOLIA;
         for chain in [one, sepolia] {
-            assert_eq!(chain.era_of(Address::ZERO), Some(Era::Legacy));
-            assert_eq!(chain.era_of(chain.v1_perp_guard_hook), Some(Era::V1));
-            assert_eq!(
-                chain.era_of(chain.v022_perp_guard_hook),
-                Some(Era::Upgradeable)
-            );
-            assert_eq!(chain.era_of(Address::repeat_byte(0x0a)), None);
+            assert!(chain.serves(chain.v1_perp_guard_hook));
+            assert!(!chain.serves(Address::ZERO));
+            assert!(!chain.serves(Address::repeat_byte(0x0a)));
         }
         assert_eq!(
             one.v1_perp_guard_hook,
             address!("63adaa672d90B91e361C3f52552ee885A6D6AaA0")
         );
         assert_eq!(
-            one.v022_perp_guard_hook,
-            address!("561Ae0C8d4f3AeeaeB92Fa892281A4dA97De0AA0")
-        );
-        assert_eq!(
             sepolia.v1_perp_guard_hook,
             address!("9FCBEc9019d37780A0c21573cC4F556691252aA0")
         );
-        assert_eq!(
-            sepolia.v022_perp_guard_hook,
-            address!("f03fF5e350EA455B452a83ef89a3bcbcD6F98aa0")
-        );
         let absent = ChainDeployments {
-            v022_perp_guard_hook: Address::ZERO,
             v1_perp_guard_hook: Address::ZERO,
             ..one
         };
-        assert_eq!(absent.era_of(Address::ZERO), Some(Era::Legacy));
-        assert_eq!(one.era_of(sepolia.v1_perp_guard_hook), None);
-        assert_eq!(one.era_of(sepolia.v022_perp_guard_hook), None);
-        assert_eq!(sepolia.era_of(one.v1_perp_guard_hook), None);
-        assert_eq!(sepolia.era_of(one.v022_perp_guard_hook), None);
+        assert!(!absent.serves(Address::ZERO), "no deployment, no market");
+        assert!(!one.serves(sepolia.v1_perp_guard_hook));
+        assert!(!sepolia.serves(one.v1_perp_guard_hook));
     }
 
     /// The known chains' readers carry their chain's deployments.

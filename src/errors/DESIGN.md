@@ -56,25 +56,31 @@ the position's fault and not transient: a caller holds the market or the
 add, and does not drop the position.
 `RevertClass` is that verdict, decided once from the selector.
 
-**Validation fails before the chain is asked.** A price that is not
-positive, a range that is not a range, a margin under the minimum, a
-block range backwards: these are the caller's mistakes and they are
-refused locally, typed, with no request sent. None is transient.
+**Validation of the caller's input fails before the chain is asked.** A
+price that is not positive, a range that is not a range, a margin under
+the minimum, a block range backwards: these are the caller's mistakes and
+they are refused locally, typed, with no request sent. None is transient.
+A `ValidationError` about what the chain returned, such as a log that
+will not decode, comes after the request that returned it.
 
 ## The mental model
 
 There are three families and one umbrella.
 
-`ValidationError` is the caller's input refused: prices, margins,
-leverage, ranges, ratios, overflow, a decode that failed, a config that
-cannot be. Never transient.
+`ValidationError` is a value refused where it entered: the caller's
+prices, margins, leverage, ranges, ratios and overflow, and chain data
+that cannot be: a log or view that will not decode (`DecodeFailed`), a
+replayed record out of order (`InvalidTape`), a controller of another
+market (`InvalidConfig`). Never transient.
 
 `ContractError` is the chain's state refusing or missing: a position
 that does not exist or is not the caller's, a module not registered, an
 event not in the receipt, a batch that failed, a block the replica lacks
 (transient), state the node pruned (not), a log range refused (not), a
-storage read that failed (transient when a transport error is the
-cause), an endpoint serving another chain (not).
+storage read that failed (transient when the node gave no execution
+answer), an endpoint serving another chain (permanent). `UnknownBuild`
+identifies a market refused at registration. `UnexpectedImplementation`
+records the pinned proxy implementation that prevented a new allowance.
 
 `TransactionError` is the send's stages: simulation reverted or failed,
 signing failed, gas unavailable, too many in flight, broadcast failed,
@@ -91,22 +97,23 @@ answers for all of them.
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`ValidationError`](validation.rs#L11) | the caller's input refused, typed per input kind; never transient, no transaction was sent. A variant names only what the caller could not have known (listed below the table) | every constructor, conversion and parse that checks its input, [`TickRange::new`](../math/DESIGN.md) and [`TransportConfigBuilder::build`](../transport/DESIGN.md) among them; every port in `math` and function in `convert`, since pure code fails only on its inputs | [`PerpCityError`](mod.rs#L46), by conversion. The strategy layer refuses a config before any request is made. |
-| [`ContractError`](contract.rs#L11) | Each contract failure states its transience. A missing or malformed v1 receipt event retains the mined hash and is permanent. Short reverts retain the full zero-to-three-byte payload and are permanent. [`BlockUnavailable`](contract.rs#L87) and [`StateUnavailable`](contract.rs#L97) distinguish a missing block from unavailable state. | Pinned reads, batches, chain and build checks, history scans and receipt parsers. | [`PerpCityError`](mod.rs#L46), by conversion. A retry loop keys on the transience the variant states; a forensic read keys on which of the pair it was. |
-| [`TransactionError`](transaction.rs#L17) | The variant identifies the send stage. `tx_hash()` is available after broadcast. `is_unconfirmed` marks trades that may still land. `MakerNotClosed` is a maker close that mined as a partial removal: transient, with its hash, since a new close reads the liquidity again. `GasLimitTooLow` is a fixed limit whose capped simulation hit a possible gas shortfall and whose uncapped call succeeds. The error is final. | [`TxPipeline::prepare`](../hft/DESIGN.md) and the send or replacement paths | [`PerpCityError`](mod.rs#L46), by conversion. The strategy layer checks the stage and hash before it retries a trade. |
-| [`NotReplaceableReason`](transaction.rs#L305) | why a stuck transaction is not signed again; `original_can_land` says whether it can be this client's, pending or mined unread, which makes the refusal unconfirmed: every reason but `WrongSender`, since a call the method does not replace (a taker trade given to `replace_v1_maker`, a maker trade given to `replace_v1_taker`, a liquidation, a call with value), one to another market, or one signed for another chain (`OtherChain`) still lands | the replacement paths of `PerpClient::replace_v1_taker` and `PerpClient::replace_v1_maker`, inside a `TransactionError::NotReplaceable` | [`NotReplaceableReason::original_can_land`](transaction.rs#L348), which `TransactionError::is_unconfirmed` asks. The strategy layer reconciles the original when it can land. |
-| [`RevertClass`](decode.rs#L201) | what a typed revert means for a retry: `Answer` for every selector but five `v1.0.0` errors; `Transient` (`StaleBeaconIndex`, `DeadlineExpired`) is the only class it calls transient; `BeaconFault` and `Hold` are not the position's fault | [`revert_class`](decode.rs#L260), from the selector alone, so the class of a selector cannot depend on the path that saw the revert (a path that keeps no selector gives none: a debt); [`TransactionError::revert_class`](transaction.rs#L528) for a simulation revert, and [`PerpCityError::revert_class`](mod.rs#L163) through it | [`RevertClass::is_transient`](decode.rs#L243), which `PerpCityError::is_transient` asks for a simulation revert. The strategy layer holds a market on a `BeaconFault`, an add on a `Hold`, and quarantines only on an `Answer`. |
-| [`PerpCityError`](mod.rs#L46) | the umbrella: one enum for every failure; [`PerpCityError::is_transient`](mod.rs#L139) answers for all; [`PerpCityError::tx_hash`](mod.rs#L194) for any post-broadcast send; `is_unconfirmed` for one that may still land, which a retry of transients must not resend; `hash_to_replace` for the hash a replacement takes next | conversion from [`ValidationError`](validation.rs#L11), [`ContractError`](contract.rs#L11), [`TransactionError`](transaction.rs#L17), the transport's and the ABI's errors, the JSON parser's, Circle's attestation service's ([`IrisError`](../cctp/DESIGN.md)), and the filesystem's for a recording read or written; nothing constructs it directly | [`Result`](mod.rs#L207); [`MakerEquityKind`](../client/DESIGN.md), as the `Failed` payload of an outcome. The strategy layer's retry loops and per-position decisions key on `is_transient` (and, for a simulation revert, on `revert_class`) and never re-classify. |
-| [`Result`](mod.rs#L207) | the crate's result: `PerpCityError` throughout; `Result<T, ValidationError>` only inside `math` and `convert`, where nothing else can fail | every read, scan and send | the strategy layer, which adds context at its binaries and nowhere else. |
+| [`ValidationError`](validation.rs#L12) | a value refused where it entered: the caller's input, or chain data that cannot be; never transient, no transaction was sent. A variant names only what the caller could not have known (listed below the table) | every constructor, conversion and parse that checks its input, [`TickRange::new`](../math/DESIGN.md) and [`TransportConfigBuilder::build`](../transport/DESIGN.md) among them; the ports in `math`, `convert`, the event decoders and the replay, which fail only on their inputs | [`PerpCityError`](mod.rs#L48), by conversion. The strategy layer refuses a config before any request is made. |
+| [`ContractError`](contract.rs#L11) | The variant records which operation failed and whether retrying can help. Mined receipt failures carry the transaction hash. A market feed gap carries the number of skipped notifications. | Pinned reads, batch reads, market registration, approvals, history scans, live market feeds and receipt parsers. | [`PerpCityError`](mod.rs#L48) exposes the cause and transience to retry loops and distinguishes an absent header from unavailable historical state. |
+| [`TransactionError`](transaction.rs#L17) | The variant identifies the send stage. `tx_hash()` is available after broadcast. `is_unconfirmed` marks trades that may still land. `MakerNotClosed` is a maker close that mined as a partial removal: transient, with its hash, since a new close reads the liquidity again. `GasLimitTooLow` is a fixed limit whose capped simulation hit a possible gas shortfall and whose uncapped call succeeds. The error is final. | [`TxPipeline::prepare`](../hft/DESIGN.md) and the send or replacement paths | [`PerpCityError`](mod.rs#L48), by conversion. The strategy layer checks the stage and hash before it retries a trade. |
+| [`NotReplaceableReason`](transaction.rs#L305) | why a stuck transaction is not signed again; `original_can_land` says whether it can be this client's, pending or mined unread, which makes the refusal unconfirmed: every reason but `WrongSender`, since a call the method does not replace (a taker trade given to `PerpClient::replace_maker`, a maker trade given to `PerpClient::replace_taker`, a liquidation, a call with value), one to another market, or one signed for another chain (`OtherChain`) still lands | the replacement paths of `PerpClient::replace_taker` and `PerpClient::replace_maker`, inside a `TransactionError::NotReplaceable` | [`NotReplaceableReason::original_can_land`](transaction.rs#L348), which `TransactionError::is_unconfirmed` asks. The strategy layer reconciles the original when it can land. |
+| [`RevertClass`](decode.rs#L178) | what a typed revert means for a retry: `Answer` for every selector except six `v1.0.0` errors; `Transient` (`StaleBeaconIndex`, `DeadlineExpired`, `ClaimNotReady`) is the only class it calls transient; `BeaconFault` and `Hold` are not the position's fault | [`revert_class`](decode.rs#L238), from the selector alone, so the class of a selector cannot depend on the path that saw the revert (a path that keeps no selector gives none: a debt); [`TransactionError::revert_class`](transaction.rs#L523) for a simulation revert, and [`PerpCityError::revert_class`](mod.rs#L164) through it | [`RevertClass::is_transient`](decode.rs#L221), which `PerpCityError::is_transient` asks for a simulation revert. The strategy layer holds a market on a `BeaconFault`, an add on a `Hold`, and quarantines only on an `Answer`. |
+| [`PerpCityError`](mod.rs#L48) | the umbrella: one enum for every failure; [`PerpCityError::is_transient`](mod.rs#L140) answers for all; [`PerpCityError::tx_hash`](mod.rs#L195) for any post-broadcast send; `is_unconfirmed` for one that may still land, which a retry of transients must not resend; `hash_to_replace` for the hash a replacement takes next | conversion from [`ValidationError`](validation.rs#L12), [`ContractError`](contract.rs#L11), [`TransactionError`](transaction.rs#L17), the transport's and the ABI's errors, the JSON parser's, Circle's attestation service's ([`IrisError`](../cctp/DESIGN.md)), and the filesystem's for a recording read or written; nothing constructs it directly | [`Result`](mod.rs#L209). The strategy layer's retry loops and per-position decisions key on `is_transient` (and, for a simulation revert, on `revert_class`) and never re-classify. |
+| [`Result`](mod.rs#L209) | the crate's result: `PerpCityError` throughout; `Result<T, ValidationError>` where a function fails only on what it was given: a constructor, a conversion, a port, a decoder, a fold over a tape | every read, scan and send | the strategy layer, which adds context at its binaries and nowhere else. |
 
 What a `ValidationError` variant carries: `NoBandCapacity`, the band's
 ticks; `ReduceOnlyViolated`, the position's perp amount a reduce-only
 change was checked against; `InvalidAmount`, the text an amount's parse
-refused; `BlockMismatch`, the two blocks inputs meant for one came from;
-`LongCloseCapacityExceeded` and `ShortCloseCapacityExceeded`, the open
-interest the contract checks on that side (with the residual a full
-removal converts) and whether the removal takes the market's last maker
-liquidity; `ExcessMakerRemoval`, the band's liquidity.
+refused; `BlockMismatch`, the two blocks inputs meant for one came from.
+
+`MinedControllerUnread` is a mined trade whose payouts could not be
+routed because the controller read failed. It is permanent so a retry
+loop does not resend the trade, and it keeps the read's own error, whose
+transience says whether reading the receipt again is worth it.
 
 The enums are `#[non_exhaustive]`. A new variant is added when a caller
 would branch on it, and existing callers with a wildcard keep compiling.
@@ -114,15 +121,16 @@ would branch on it, and existing callers with a wildcard keep compiling.
 `NotReplaceable` refuses before signing. `ReplacementUnconfirmed` carries the original
 hash, its nonce, any replacement hash, whether the node rejected it, and the
 cause; its transience,
-[`is_revert`](transaction.rs#L502) and [`revert_class`](decode.rs#L260)
-are the cause's. A market of another build is refused as one, before the
-look-up, so the hash the caller gave is kept and reported unresolved.
+[`is_revert`](transaction.rs#L497) and [`revert_class`](decode.rs#L238)
+are the cause's. An identity failure before lookup keeps the original hash
+and reports it unresolved.
 `ReplacementNonceUsed` says the nonce advanced and no receipt was found
 for either hash after several looks: evidence of the nonce, not of the
 winner, so neither hash can land and the effect is unknown. It keeps
 `refused`, so `tx_hash` names the original after a refused replacement.
 `hash_to_replace` names the hash a caller replaces next: the replacement
-the node did not reject, else the original.
+the node did not reject, else the original. An unknown build gives no
+replacement target.
 
 ## Edges
 
@@ -139,12 +147,18 @@ the node did not reject, else the original.
   transient at this level.
 - From [`math`](../math/DESIGN.md): only `ValidationError`, because pure
   math can fail only on its inputs.
-- Out to the strategy layer: retry loops, the maker-equity batch's
-  per-position retry decision, a forensic tool's refusal to treat a
+- Out to the strategy layer: retry loops, a preview batch's
+  per-position retry decision
+  ([`StateAt::preview_positions`](../client/DESIGN.md)), a forensic tool's refusal to treat a
   pruned block as a missing position, all key on `is_transient`, and,
   for a simulation revert, on `revert_class`, so a beacon fault holds a
   market instead of dropping its positions. The
   layer above adds context at its binaries and never re-classifies.
+
+`ContractError::MarketFeedInvalidated` names a block previously seen by the
+live feed. `ContractError::MarketFeedLagged` counts notifications its
+receiver lost. Both are terminal for that feed and require a canonical
+replay and a fresh subscription.
 
 ## Terminology
 
@@ -167,12 +181,15 @@ the node did not reject, else the original.
 - **Classify**: decide which variant a node's answer is, at the read that
   saw it.
 
+A V4 liquidity underflow during maker removal decodes as `SafeCastOverflow`.
+The selector carries no amounts and is a nontransient execution answer.
+
 ## Debts
 
 - **`is_transient` is by wrapping path for bare contract calls** (SDK
   #115). A transport failure inside a now-read surfaces as an ABI error
   the classification does not recognise. The pinned reads fixed their
-  half. The typed era read keeps an ABI error when it has execution
+  half. The market's identity read keeps an ABI error when it has execution
   evidence and returns transient `Rpc` when the node reply has none.
 - **`MulticallFailed` carries a string.** The reasons a batch fails are
   few and known; they should be variants a caller can branch on.

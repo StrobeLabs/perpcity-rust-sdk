@@ -3,6 +3,7 @@
 //! test, the fixtures they share here.
 
 mod beacon;
+mod controller;
 mod handle;
 mod recording;
 mod refusals;
@@ -26,7 +27,8 @@ use super::test_support::{
 };
 use super::*;
 use crate::constants::Q96;
-use crate::contracts::{IBeacon, IERC20, IPoolManagerState, Perp, SwapResult};
+use crate::contracts::v1::{self, IBeacon};
+use crate::contracts::{IERC20, IPoolManagerState};
 use crate::convert::pack_balance_delta;
 use crate::errors::{ContractError, PerpCityError, ValidationError};
 use crate::events::MarketEvent;
@@ -98,10 +100,13 @@ fn transfer_log(from: Address, to: Address, value: u64, block: u64) -> Log {
 
 const PERP: Address = Address::repeat_byte(0xF0);
 
-fn taker_opened(pos_id: u64) -> Perp::TakerOpened {
-    Perp::TakerOpened {
+/// Position `pos_id` opened by [`WALLET_A`] with 10 USDC of margin.
+fn taker_opened(pos_id: u64) -> v1::Perp::TakerOpened {
+    v1::Perp::TakerOpened {
         posId: U256::from(pos_id),
-        sr: SwapResult {
+        owner: WALLET_A,
+        margin: 10_000_000,
+        sr: v1::SwapResult {
             delta: pack_balance_delta(100_000_000, -100_000_000),
             ammPrice: Q96,
             totalFeeAmt: alloy::primitives::I256::try_from(1_000_000i64).unwrap(),
@@ -109,19 +114,19 @@ fn taker_opened(pos_id: u64) -> Perp::TakerOpened {
             protocolFeeAmt: U256::from(100_000u64),
             creatorFeeAmt: U256::from(100_000u64),
             insuranceFeeAmt: U256::from(100_000u64),
+            feeFundFeeAmt: U256::from(300_000u64),
         },
+        lastCumlFundingX96: alloy::primitives::I256::ZERO,
     }
 }
 
-fn position_mint(owner: Address, pos_id: u64) -> Perp::Transfer {
-    position_transfer(Address::ZERO, owner, pos_id)
-}
-
-fn position_transfer(from: Address, to: Address, pos_id: u64) -> Perp::Transfer {
-    Perp::Transfer {
-        from,
-        to,
-        tokenId: U256::from(pos_id),
+/// The recorded owner of `pos_id` moving from `old` to `new`: an open from
+/// the zero address, a close to it.
+fn owner_updated(pos_id: u64, old: Address, new: Address) -> v1::Perp::PositionOwnerUpdated {
+    v1::Perp::PositionOwnerUpdated {
+        posId: U256::from(pos_id),
+        oldOwner: old,
+        newOwner: new,
     }
 }
 
@@ -132,8 +137,13 @@ fn addresses() -> TapeAddresses {
     TapeAddresses {
         perp: PERP,
         beacon: BEACON,
+        beacon_history: Default::default(),
         pool_manager: POOL_MANAGER,
         pool_id: POOL_ID,
+        withdrawal_controller: None,
+        controller_starts: Default::default(),
+        last_controller_rotation: None,
+        controller_block: None,
     }
 }
 

@@ -22,7 +22,8 @@ graph of nodes, and it is part of what a change must keep true.
   lives here. A `sol!` block, a storage slot, a port of contract math or a
   send pipeline belongs here; a decision does not.
 - **Bindings match deployed bytecode**, verified live and locked in
-  `abi_lock`. Events keep every era decodable. See `contracts/DESIGN.md`.
+  `abi_lock`. Every event the served build emits decodes. See
+  `contracts/DESIGN.md`.
 - **Money is exact.** Ported math is transcribed one-to-one in integers
   with the contract's rounding and anchored to a golden vector from real
   chain state. The f64 surface is for humans and is named so.

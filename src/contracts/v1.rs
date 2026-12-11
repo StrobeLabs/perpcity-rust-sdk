@@ -1,12 +1,9 @@
 //! The bindings of the audited build, contracts tag `v1.0.0` (`0df4208`),
 //! with the beacons at `f762da1`.
 //!
-//! A `v1.0.0` market shares no struct shape, trade selector or position
-//! event with the two earlier builds, so it has its own module: every name
-//! here is the `v1.0.0` source's name, and a caller picks this module by
-//! the market's era. The factories, hooks and implementations are deployed
-//! on Arbitrum One and Arbitrum Sepolia (one address per chain, a different
-//! contract on each).
+//! Every name here is the `v1.0.0` source's name. The factories, hooks and
+//! implementations are deployed on Arbitrum One and Arbitrum Sepolia (one
+//! address per chain, a different contract on each).
 //!
 //! Each interface is the deployed contract's ABI, complete for [`Perp`],
 //! [`PerpFactory`], [`WithdrawalController`] and [`IBeacon`]; a module
@@ -17,7 +14,7 @@
 //! every item's names, return types, `indexed` flags and mutability,
 //! against `forge inspect` at the tag.
 //!
-//! Units as in the earlier builds, with these additions: `X192` and `X128`
+//! Units as in [`crate::contracts`], with these additions: `X192` and `X128`
 //! fields are scaled by `2^192` and `2^128`, `X64` capacities by `2^64`,
 //! `deadline` is a unix timestamp in seconds, and a `BalanceDelta` field
 //! (`delta`) is the packed `int256`.
@@ -177,6 +174,7 @@ sol! {
 
     /// `previewPosition`'s answer: a position valued as a liquidation
     /// would value it now.
+    #[derive(Debug, PartialEq, Eq)]
     struct PositionPreview {
         bool isMaker;
         uint256 markPrice;
@@ -537,7 +535,7 @@ sol! {
             uint256 shortReserveFee
         );
         event TicksCrossed(int24 startingTick, int24 endingTick, bool zeroForOne);
-        /// Same topic as the earlier builds; the third word is `X192` here.
+        /// The third word is `X192`.
         event TickInitialized(int24 tick, int256 cumlFundingOppX96, int256 cumlFundingDivSqrtPOppX192);
         event TickDeleted(int24 tick);
 

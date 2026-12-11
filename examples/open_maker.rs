@@ -6,9 +6,6 @@
 //! 3. Estimate liquidity for the desired margin
 //! 4. Open the maker position
 //!
-//! **Note:** Makers are currently subject to a 7-day lockup, so the position
-//! cannot be closed immediately after opening.
-//!
 //! # Running
 //!
 //! ```bash
@@ -68,12 +65,11 @@ async fn main() -> Result<()> {
         ARBITRUM_SEPOLIA_CHAIN_ID,
     );
     let client = PerpClient::new(chain.market(perp), signer);
-    println!("connected to {rpc_url}");
 
     // -- Warm caches --
     client.sync_nonce().await?;
     client.chain().refresh_gas().await?;
-    client.ensure_approval(U256::MAX).await?;
+    client.ensure_approval(U256::from(100_000_000u64)).await?;
 
     // -- Read market state --
     let pool_price = client.market().get_pool_price().await?;
@@ -84,38 +80,40 @@ async fn main() -> Result<()> {
     let price_lower = pool_price * 0.95;
     let price_upper = pool_price * 1.05;
 
-    let tick_lower = align_tick_down(price_to_tick(price_lower)?, tick_spacing);
-    let tick_upper = align_tick_up(price_to_tick(price_upper)?, tick_spacing);
-    println!("range: {price_lower:.2} – {price_upper:.2} (ticks {tick_lower}..{tick_upper})");
+    let range = TickRange::new(
+        align_tick_down(price_to_tick(price_lower)?, tick_spacing),
+        align_tick_up(price_to_tick(price_upper)?, tick_spacing),
+    )?;
+    println!(
+        "range: {price_lower:.2} – {price_upper:.2} (ticks {}..{})",
+        range.lower(),
+        range.upper()
+    );
 
     // -- Estimate liquidity for 100 USDC margin --
-    let margin = 100.0;
+    let margin = UsdcAtoms::new(100_000_000);
     // `estimate_liquidity` returns the depth the pool can hold or an error:
     // a size past `uint128` is not a large position, it is one no pool could
     // store, so there is nothing sensible to clamp it to.
-    let liquidity = estimate_liquidity(
-        &TickRange::new(tick_lower, tick_upper)?,
-        UsdcAtoms::try_from(margin)?,
-    )?;
+    let liquidity = estimate_liquidity(&range, margin)?;
     println!("liquidity: {}", liquidity.units());
 
-    // -- Open maker position --
+    // -- Open maker position, with no bound on either token paid in --
     let pos_id = client
         .open_maker(
-            &OpenMakerParams {
+            client.address(),
+            &ExactOpenMakerParams {
                 margin,
-                price_lower,
-                price_upper,
+                range,
                 liquidity,
-                max_amt0_in: u128::MAX,
-                max_amt1_in: u128::MAX,
+                max_amt0_in: PerpAtoms::new(u128::MAX),
+                max_amt1_in: UsdcAtoms::new(u128::MAX),
             },
             Urgency::Normal,
         )
         .await?
         .pos_id;
     println!("opened maker position {pos_id}");
-    println!("note: this position is subject to a 7-day lockup before it can be closed");
 
     Ok(())
 }

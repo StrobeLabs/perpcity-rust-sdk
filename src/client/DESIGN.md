@@ -58,19 +58,17 @@ doubt. The pipeline owns the account's next nonce so that ordering is a
 fact the client holds rather than a race with the node.
 
 **Probes are sends without the send.** Whether a liquidation would
-succeed is a question only the contract can answer, and it depends on who
-asks: the deployed contracts charge the sender for bad debt, so a probe
-from an unfunded address gets a different answer than the funded sender's
-transaction would. A probe is therefore an `eth_call` from the address
+succeed is a question only the contract can answer, so a probe asks it
+the way the send will: an `eth_call` of the same call from the address
 that will send, at the gas cap the send will use. If the cap can explain
 a failure, a second pending call removes it. A pass gives `GasLimitTooLow`.
 A failure supplies the error. A position-size read without execution
 evidence is transient, like the market identity read.
 
-**The unit boundary is one line thick.** A trade's margin enters as `f64`
-USDC and is scaled to atoms exactly once, in `convert`, at the moment a
-trade builds its call. A price leaves the chain as X96 and becomes `f64`
-once, at the moment a read builds its result. Nothing in between
+**The unit boundary is one line thick.** A price leaves the chain as X96
+and becomes `f64` once, in `convert`, at the moment a read builds its
+result. A write crosses nothing: it takes the wire's units, so a figure
+sized to the atom reaches the chain as it was sized. Nothing in between
 converts, so the precision loss is known, bounded and in one place:
 `Q96_PRECISION` is the bound on a price and the 6-decimal scaling is
 exact. A conversion called from inside a computation is the boundary
@@ -78,11 +76,10 @@ leaking, and every conversion refuses what the chain would refuse rather
 than saturating or wrapping into a plausible wrong answer — the two bugs
 that rule has caught were both a silent cast.
 
-**A caller that must not round-trip through `f64` has an exact door.**
-The `Exact*` parameter types carry atoms directly and are the single
-submission path; the human types scale into them. A market maker sizing
-to the atom uses the exact door and never converts, so the boundary is on
-the human path and not on the critical one.
+**The writes speak wire units only.** The `Exact*` parameter types carry
+atoms directly and are the single submission path. A caller that thinks
+in USDC converts on the unit type, where the conversion says what it
+costs, before it builds one; the send path holds no float.
 
 **Batches are one block or nothing.** A read over many positions is one
 multicall per stage, every stage at the handle's block, and a failure is
@@ -91,7 +88,7 @@ chunk's shared read was serving, or the market-wide read that everything
 depends on. A batch never silently drops an id; every input gets an
 outcome, and the outcome says whether a retry can help. The shape is one
 type, `RowOutcome`, and one driver that chunks, fans out and classifies;
-`positions`, the maker and the taker rows are one read, three views.
+`positions`, `owners`, `maker_bands` and the previews are views of it.
 
 ## The mental model
 
@@ -112,22 +109,20 @@ other tense through `state()` and `state_at(number)`.
 header once; every read on it is pinned to the hash, and the results
 carry the block. Its reads have no prefix: `capacity`, `pool`, `mark`,
 `solvency`, `position`, `maker_band`, and the batches, `positions`,
-`maker_equities` and `taker_healths`. Every read that once pinned its own block (capacity,
-margin ratios, the pool, the maker-equity batch) lives here, and
-`MarketReader` keeps one-line conveniences over a fresh lagged handle
-for callers that want one value and do not care about agreement:
-`get_capacity`, `get_margin_ratios`, `get_pool_snapshot`, `get_mark`,
-`get_maker_equities` and `get_taker_healths`. Those are the `get_*` reads whose block is the
-lagged snapshot block rather than the head; their results carry it.
-V1 marks and snapshots call the pinned market’s `readBeaconIndex` and preserve its revert data.
-The timestamp read calls the beacon directly.
+`owners`, `maker_bands` and `preview_positions`. `MarketReader` keeps
+one-line conveniences over a fresh lagged handle for callers that want
+one value and do not care about agreement: `get_capacity`,
+`get_margin_ratios`, `get_pool_snapshot` and `get_mark`. Those are the
+`get_*` reads whose block is the lagged snapshot block rather than the
+head; their results carry it. Marks and snapshots call the pinned
+market's `readBeaconIndex` and preserve its revert data. The timestamp
+read calls the beacon directly.
 
-Underneath the maker batch sit the crate's raw storage reads: the V4
-fee-growth `extsload` and the tick-funding `eth_getProof` with its
-`eth_getStorageAt` fallback, a fourth kind of source beside range scans,
-key lookups and view calls at a block. They live on the handle like any
-pinned read but crate-private: compensation for contracts that expose no
-settle preview, deleted at the cutover.
+Under some pinned reads sit raw storage reads, a fourth kind of source
+beside range scans, key lookups and view calls at a block, for state the
+contracts expose no exact getter for: the stored EMAs and the X64 close
+depth by `eth_getStorageAt`, the pool's tick map by `extsload`, the
+proxy's implementation slot.
 
 `PerpClient` is a signer on a market: a `MarketReader` plus the wallet
 and the transaction pipeline. Every write goes through it, and it is
@@ -214,48 +209,38 @@ send would fail the same way. The starred `no` is a full pipeline, which
 clears itself as receipts arrive but which `is_transient` does not yet
 call transient; the [`errors`](../errors/DESIGN.md) node records it.
 
-Around the path sit the trades, thin over it: each takes human-unit
-parameters, scales them once, and delegates to an exact twin that is the
-single submission path. Limits follow the swap's direction. And the
-probes: the liquidation `eth_call`s that ask the contract the question the
-send would ask.
+Around the path sit the [writes](v1_trades/DESIGN.md), thin over it: each
+takes exact parameters, adds the deadline, and reads its outcome from
+the receipt's event. Limits follow the swap's direction. And the probes:
+the liquidation `eth_call`s that ask the contract the question the send
+would ask.
 
 ## The type system
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`ChainReader`](chain.rs#L127) | one chain: one transport, one deployment set, one set of caches shared by everything built over it | [`ChainReader::new`](chain.rs#L174) over an [`HftTransport`](../transport/DESIGN.md) and a [`ChainDeployments`](chain.rs#L50); [`ChainReader::arbitrum`](chain.rs#L181) and [`ChainReader::arbitrum_sepolia`](chain.rs#L187) for the known chains, each taking the chain on trust until [`ChainReader::checked`](chain.rs#L223) asks the endpoint | [`ChainReader::market`](market.rs#L35), which is how every market reader is made; [`ChainReader::history`](chain.rs#L262), which hands out the scanning handle; the wallet reads, [`ChainReader::balance_of`](chain.rs#L361) among them, and the index read; any helper bounded on `AsRef<ChainReader>`. The strategy layer builds one per process, and that sharing is why the caches live here and not on a market. |
-| [`MarketReader`](market.rs#L28) | one market, read now: a `Perp` over a `ChainReader`; every read is current, takes no block and is named for what it returns. `tape_addresses` answers for the past tense; an earlier beacon is the `history` node's debt. `era` names the build, cached with the pool key, and `is_upgradeable` is "is `v0.2.2`" | [`ChainReader::market`](market.rs#L35) | [`MarketReader::state`](state.rs#L417), [`MarketReader::state_at`](state.rs#L451) and `state_at_head`, the door to the other tense, and the `get_*` conveniences; [`PerpClient::new`](mod.rs#L287); [`LiveTakerMarket::subscribe`](../feeds/DESIGN.md); [`TapeAddresses`](../history/tape/DESIGN.md); [`MarketReader::liquidation_calldata`](market.rs#L217), for a signer bound elsewhere, on every build; `get_taker_fee_rates`, the `v1.0.0` fee bound's rates from one pinned head block; [`MarketReader::get_guard_hook_perp`](market.rs#L188), the perp the chain's `v1.0.0` guard hook stores for this market's pool id, which a caller sets against `perp` to refuse a market the hook does not know. The strategy layer, which reads only `v0.2.2` markets. |
-| [`StateAt`](state.rs#L76) | One market at one block hash. V1 position previews, close depth and collateral totals use this hash. Beacon timestamps and V1 cumulatives use the same pin as prices and positions. V1 taker fee reads pin the module and rates. Maker removals pin pool price and open interest with close depth. | [`MarketReader::state`](state.rs#L417), at the lagged snapshot block; [`MarketReader::state_at`](state.rs#L451), at a block the caller names | Its reads supply market state. [`StateAt::positions`](state.rs#L669), [`StateAt::owners`](state.rs#L701), [`StateAt::maker_equities`](maker_equity.rs#L316) and [`StateAt::taker_healths`](taker_health.rs#L54) batch IDs. Replay seeds its books with [`StateAt::books`](state.rs#L551). |
-| [`RowOutcome`](state.rs#L328) | one id's row in a batch: exactly one per input id, in input order; `Ok(None)` is an id with no row; `Err` is that id's failure and says whether to retry | [`StateAt::positions`](state.rs#L669), [`StateAt::owners`](state.rs#L701) and [`StateAt::taker_healths`](taker_health.rs#L54), one row multicall per chunk, the second's `None` a burned id (an inactive one on `v1.0.0`) and the third's row a taker's health at the handle's mark; [`MarketReader::get_taker_healths`](taker_health.rs#L26) as the convenience | the maker-equity batch, on the same driver. The strategy layer's solvency folds, which sweep every id a market ever minted, and its liquidation sweep, which retries the transient failures and probes the rest. |
-| [`PositionRow`](state.rs#L188), [`StoredMarginRatios`](state.rs#L206) | A position holds signed perp and USDC legs, settled margin and a funding checkpoint. Legacy and v0.2.2 store the opening ratios. V1 reads ratios from its module. Each V1 position read pairs the row and `positionOwner` in one multicall. A nonzero owner identifies an active position even when its legs and margin are zero. | [`StateAt::position`](state.rs#L635), [`StateAt::positions`](state.rs#L669) and [`MarketReader::get_position`](queries.rs#L545) decode the binding for the market's era. | Replay seeds its legs and margin. The strategy layer sums margin. `PerpClient::close_taker` reverses the perp leg on the two earlier builds. On `v1.0.0`, `PerpClient::close_taker_v1` reverses it and `PerpClient::adjust_taker_v1` checks a reduce-only change against it. |
-| [`PositionRole`](market.rs#L310) | the role a position plays, maker or taker: a band in the pool, or a directional position against it. The liquidation twins are keyed on it, and the replay's liquidation and settlement records carry it | the liquidation probes and sends choose it; the replay's activity fold reads it off the event family | [`MarketReader::liquidation_calldata`](market.rs#L217), which encodes the era's call for it; [`Liquidation`](../history/replay/DESIGN.md) and `Settlement` in the replay; the strategy layer, when it splits a reading by side. |
-| [`PerpClient`](mod.rs#L234) | one signer on one market: a `MarketReader` plus a wallet and a pipeline that owns the next nonce. No float on the exact paths: `close_maker` negates the band's [`LUnits`](../units/DESIGN.md) through the type, and `transfer_usdc` sends the [`UsdcAtoms`](../units/DESIGN.md) it is given | [`PerpClient::new`](mod.rs#L287) from a [`MarketReader`](market.rs#L28) and any alloy signer | [`PerpClient::tx`](transactions.rs#L453) for a raw call, and the trades, probes and transfers over it, the `v1.0.0` maker and taker writes and their replacements among them; the [`TxBuilder`](transactions.rs#L50) borrows it. The strategy layer holds one per wallet; a helper that only reads should not take it. |
-| [`TxBuilder`](transactions.rs#L50) | one transaction, not yet sent: one nonce, one hash, one typed outcome | [`PerpClient::tx`](transactions.rs#L453) | [`TxBuilder::send`](transactions.rs#L119), the only way out, which drives the pipeline and returns the receipt. Every trade on `PerpClient` goes through it, and the strategy layer uses it directly for a call the trades do not cover. Its shape, parameters first and one `send`, is what makes every failure variant a stage. |
-| [`MakerEquityOutcome`](maker_equity.rs#L58), [`MakerEquityKind`](maker_equity.rs#L67) | one position's result in a batch: one outcome per input id, in input order; `Computed` carries a boxed [`MakerEquityBreakdown`](../math/DESIGN.md), so a sweep's not-a-maker outcomes stay small; `Failed` carries an error whose transience says whether to retry | [`StateAt::maker_equities`](maker_equity.rs#L316), [`StateAt::maker_equities_at_mark`](maker_equity.rs#L324); [`MarketReader::get_maker_equities`](maker_equity.rs#L261) and [`MarketReader::get_maker_equities_at_mark`](maker_equity.rs#L266) as the conveniences | nothing in the crate. The strategy layer's liquidation scanners and equity audits, which retry the transient failures and act on the rest; the per-position shape keeps one bad row from failing the batch. V1 callers use `preview_positions`. |
-| [`OpenTakerParams`](trades.rs#L30) | what a caller wants to do, in human units: none beyond field types; scaled once at the call | the caller | [`PerpClient::open_taker`](trades.rs#L328), which scales it once into the exact form. |
-| [`ExactOpenTakerParams`](trades.rs#L43) | the same in the chain's units — margin as [`UsdcAtoms`](../units/DESIGN.md), the exposure as [`PerpDelta`](../units/DESIGN.md), the limit as the [`UsdcAtoms`](../units/DESIGN.md) a quote produces — so a figure sized to the atom cannot be handed over as the wrong asset; the single submission path, with no float on it | the caller, sizing to the atom; the human-unit open builds one by scaling, inside `PerpClient::open_taker` rather than as a conversion, which is a debt | [`PerpClient::open_taker_exact`](trades.rs#L344). A market maker that must not round-trip through `f64` builds this one. |
-| [`AdjustTakerParams`](trades.rs#L79) | an adjustment in human units; a close is an adjustment by the whole size | the caller; `PerpClient::close_taker` builds one inside | [`PerpClient::adjust_taker`](trades.rs#L468). |
-| [`ExactAdjustTakerParams`](trades.rs#L93) | the same in the chain's units, the margin change a [`UsdcDelta`](../units/DESIGN.md) because it can withdraw; the single submission path | the caller; the human-unit adjustment builds one by scaling inside `PerpClient::adjust_taker`, and `PerpClient::close_taker` builds one from the position's reversed delta | [`PerpClient::adjust_taker_exact`](trades.rs#L483). |
-| [`OpenMakerParams`](trades.rs#L59) | a band to open in human units: margin in USDC, two prices, and a depth as [`LUnits`](../units/DESIGN.md) rather than a bare integer | the caller | [`PerpClient::open_maker`](trades.rs#L396), which scales the margin, widens the prices to the enclosing ticks on the pool's spacing, and builds the exact form. |
-| [`ExactOpenMakerParams`](trades.rs#L109) | the band as the pool will store it: a [`TickRange`](../math/DESIGN.md) rather than two loose ticks, the depth as [`LUnits`](../units/DESIGN.md), the margin and the two deposit caps as the asset counts they are. The single submission path; the ticks' alignment to the spacing is the one check left to the contract | the caller, placing a band it sized itself; the human-unit open builds one inside `PerpClient::open_maker` | [`PerpClient::open_maker_exact`](trades.rs#L415) and [`PerpClient::open_maker_v1`](v1_trades/maker.rs#L227). The strategy layer's ladders, which already hold a `TickRange` and an `LUnits` and were converting both back to floats to get here. |
-| [`AdjustMakerParams`](trades.rs#L128) | a maker adjustment in human units, its change of depth already an [`LDelta`](../units/DESIGN.md); scaled once at the call | the caller | [`PerpClient::adjust_maker`](trades.rs#L594), which scales it into an `ExactAdjustMakerParams` and delegates. |
-| [`ExactAdjustMakerParams`](trades.rs#L146) | the same in the chain's units: the margin change a [`UsdcDelta`](../units/DESIGN.md) because it can withdraw, the depth change an [`LDelta`](../units/DESIGN.md), the two limits the asset counts they are; the single submission path, and a close is the negation of the whole liquidity | the caller, resizing a band it sized itself; the human-unit adjustment builds one by scaling inside `PerpClient::adjust_maker`, and `PerpClient::close_maker` builds one from the negated depth | [`PerpClient::adjust_maker_exact`](trades.rs#L610) and [`PerpClient::adjust_maker_v1`](v1_trades/maker.rs#L281). The strategy layer's makers, whose plan already holds the deltas as these types. |
-| [`OpenResult`](trades.rs#L171) | what an open did: the hash, the id, the realised deltas from the receipt's event, not the request, and in the event's own [`PerpDelta`](../units/DESIGN.md) and [`UsdcDelta`](../units/DESIGN.md) rather than an `f64` rounded at this boundary — a caller summing fills adds exact atoms. A maker open emits no swap, so both are zero | [`PerpClient::open_taker_exact`](trades.rs#L344) and [`PerpClient::open_maker`](trades.rs#L396) | nothing in the crate. The strategy layer records what actually filled. |
-| [`AdjustTakerResult`](trades.rs#L190) | what a taker adjustment did, from the receipt, its deltas typed as on [`OpenResult`](trades.rs#L171); a margin-only adjust performs no swap and both are zero | [`PerpClient::adjust_taker_exact`](trades.rs#L483), and [`PerpClient::close_taker`](trades.rs#L560) over it | nothing in the crate. The strategy layer. |
-| [`AdjustMakerResult`](trades.rs#L203) | what a maker adjustment did, from the receipt | [`PerpClient::adjust_maker_exact`](trades.rs#L610), and [`PerpClient::adjust_maker`](trades.rs#L594) and [`PerpClient::close_maker`](trades.rs#L659) over it | nothing in the crate. The strategy layer. |
-| [`LpFee`](queries.rs#L108), [`LpFeeCurve`](queries.rs#L123) | Fixed LP rate on earlier builds. The mutable v1 fees module gives the curve parameters and maximum swap fee at the snapshot hash, bypassing the address cache. | Market configuration reads | Fees and the HFT cache retain the fee shape. |
-| [`MarketConfig`](queries.rs#L48), [`Bounds`](queries.rs#L75), [`Fees`](queries.rs#L94) | Configuration includes bounds, the EMA window and pool price at the read. Fee shares use exact millionths. The LP fee is fixed on earlier builds and a curve on V1. | [`MarketReader::get_config`](queries.rs#L478); [`MarketReader::get_snapshot`](queries.rs#L750), alongside the snapshot | nothing in the crate. The strategy layer reads it once per market, and advances the snapshot's EMAs by its window. |
-| [`MarginRatios`](state.rs#L105), [`MarginRatioTriple`](state.rs#L87) | the two kinds' margin ratios, each a [`Ratio`](../units/DESIGN.md): init, liquidation, backstop. Stored as the module's integers, so `fraction()` derives the number a person reads and nothing round-trips through a float to recover the `uint24` | [`StateAt::margin_ratios`](state.rs#L1120); [`MarketReader::get_margin_ratios`](state.rs#L471) as the convenience | nothing in the crate. The strategy layer's sizing and health checks. |
-| [`MarketSnapshot`](queries.rs#L161) | Pool, index and mark prices, stored EMAs, funding and open interest share the lagged snapshot block. Its block context lets callers pin subsequent reads. | [`MarketReader::get_snapshot`](queries.rs#L750). | The strategy layer seeds its live cache and updates it from the feed. |
-| [`OpenInterest`](queries.rs#L144) | the two sides' draw as the contract accumulates it: a [`PerSide`](../units/DESIGN.md) of [`PerpAtoms`](../units/DESIGN.md), the same shape and unit as the capacity it draws on, so the two compare without a conversion; `on` reads a side and `total` the market | [`MarketReader::get_open_interest`](queries.rs#L688), from the contract's own pair | [`MarketSnapshot`](queries.rs#L161), as a field; the strategy layer's capacity gauges, which price it at a mark through `PerpAtoms::value_at`. |
-| [`SolvencyState`](state.rs#L122) | the market's solvency books at a block, as [`UsdcAtoms`](../units/DESIGN.md): the figures they are set against — every position's margin summed, the USDC the contract holds, the same books folded from the tape — are exact, and a comparison to the cent needs both sides exact | [`StateAt::solvency`](state.rs#L532); [`Replay::solvency`](../history/replay/DESIGN.md), the same books from the tape, which the read checks | nothing in the crate. The strategy layer's solvency audits and its monitor's solvency reading, which gate on the replay's gaps before trusting the fold. |
-| [`MarketRates`](state.rs#L171) | the rates the last touch set, as `rates()` returns them and `RatesAndEmasRefreshed` emits them: funding per day as a [`FundingRate`](../units/DESIGN.md), the utilization fees as a [`PerSide`](../units/DESIGN.md) of [`UtilizationRate`](../units/DESIGN.md), and the touch's timestamp. The read side of a fold accessor, so the rates keep two producers | [`StateAt::rates`](state.rs#L919); the `RatesAndEmasRefreshed` event carries the same three | the replay's seed in the history module, which reads it beside the stored EMAs, the cumulatives, the modules and the maker bands: every figure the fold holds, read at one block, so a fold starts from the reads and the tape continues it. |
-| [`ChainDeployments`](chain.rs#L50) | the addresses a chain shares: collateral, pool manager, the `v0.2.2` and `v1.0.0` guard hooks, and the `v1.0.0` factory and `WithdrawalController` implementation, each one chain's (`Address::ZERO` for a build the chain lacks). It is the one home of the hooks the era is read against: no hook address is a literal anywhere else | `ChainDeployments::ARBITRUM` and `ChainDeployments::ARBITRUM_SEPOLIA` for the known chains, or the caller for another | [`ChainReader::new`](chain.rs#L174); [`ChainDeployments::era_of`](chain.rs#L95), the one rule that maps a pool key's hook to an [`Era`](queries.rs#L242) or to none. |
-| [`Era`](queries.rs#L242) | The deployment guard hook identifies Legacy, Upgradeable or V1 for the life of the market. The build determines swap price limits and the protocol fee cap. | [`ChainDeployments::era_of`](chain.rs#L95), inside `MarketImmutables`; [`MarketReader::era`](market.rs#L166), once per market | Position, liquidation and close paths select the contract interface by build. |
-| [`Balances`](chain.rs#L110) | one address's USDC as [`UsdcAtoms`](../units/DESIGN.md) and its ETH in wei, from one multicall; exact, so balances before and after a run subtract to the atom | [`ChainReader::get_balances`](chain.rs#L394) and `get_balances_batch`, one per address in input order; `ChainReader::balance_of` and `PerpClient::get_usdc_balance` give the USDC alone, as `UsdcAtoms` | nothing in the crate. The strategy layer's treasury, which funds and drains wallets by these figures, and its operators' receipts. |
-| `MarketImmutables` (crate-private) | a market's deployment-fixed values: pool id, tick spacing and its `Era`, one record because all three are fixed at deployment, read once, and wanted together by the pool reads, `MarketReader::era` and the liquidation calldata; never pinned: the pool key first, whose hook names the era, then the era's pool id view (`POOL_ID()`, or `poolId()` on `v1.0.0`). An unknown build reads nothing after the pool key and is not cached | the first pinned pool read, era read, position read or liquidation call on a market, then the chain reader's cache | the pool reads, `MarketReader::era`, the position reads and the liquidation calldata, and no caller |
-| `CachedMarket` (crate-private) | a known era and its pool-key tick spacing, with a pool ID once the immutables read completes | `MarketReader::identity_at` caches a known hook. `MarketReader::immutables` fills the pool ID | `MarketReader::era_at` and `MarketReader::cached_era` route sends. `MarketReader::immutables` returns validated immutable values |
+| [`ChainReader`](chain.rs#L116) | one chain: one transport, one deployment set, one set of caches shared by everything built over it | [`ChainReader::new`](chain.rs#L162) over an [`HftTransport`](../transport/DESIGN.md) and a [`ChainDeployments`](chain.rs#L49); [`ChainReader::arbitrum`](chain.rs#L169) and [`ChainReader::arbitrum_sepolia`](chain.rs#L175) for the known chains, each taking the chain on trust until [`ChainReader::checked`](chain.rs#L211) asks the endpoint | [`ChainReader::market`](market.rs#L41), which is how every market reader is made; [`ChainReader::history`](chain.rs#L250), which hands out the scanning handle; the wallet reads, [`ChainReader::balance_of`](chain.rs#L357) among them, and the index read; any helper bounded on `AsRef<ChainReader>`. The strategy layer builds one per process, and that sharing is why the caches live here and not on a market. |
+| [`MarketReader`](market.rs#L34) | one market, read now: a `Perp` over a `ChainReader`; every read is current, takes no block and is named for what it returns. `tape_addresses` reconstructs beacon changes and controller starts for the past tense | [`ChainReader::market`](market.rs#L41) | [`MarketReader::state`](state.rs#L329), [`MarketReader::state_at`](state.rs#L364) and `state_at_head`, the door to the other tense, and the `get_*` conveniences; [`PerpClient::new`](mod.rs#L251); [`LiveTakerMarket::subscribe`](../feeds/DESIGN.md); [`TapeAddresses`](../history/tape/DESIGN.md); [`MarketReader::liquidation_calldata`](market.rs#L197), for a signer bound elsewhere. The strategy layer. |
+| [`StateAt`](state.rs#L82) | One market at one block hash. Position previews, close depth and collateral totals use this hash. Beacon timestamps and cumulatives use the same pin as prices and positions. Taker fee reads pin the module and rates. Owner discovery pins the position counter and ownership batches together. | [`MarketReader::state`](state.rs#L329), at the lagged snapshot block; [`MarketReader::state_at`](state.rs#L364), at a block the caller names | Its reads supply market state. [`StateAt::positions`](state.rs#L531), [`StateAt::owners`](state.rs#L554), [`StateAt::maker_bands`](state.rs#L664) and [`StateAt::preview_positions`](state/preview/mod.rs#L80) batch IDs. |
+| [`RowOutcome`](state.rs#L241) | one id's row in a batch: exactly one per input id, in input order; `Ok(None)` is an id with no row; `Err` is that id's failure and says whether to retry | [`StateAt::positions`](state.rs#L531), [`StateAt::owners`](state.rs#L554), [`StateAt::maker_bands`](state.rs#L664) and [`StateAt::preview_positions`](state/preview/mod.rs#L80), one row multicall per chunk, `None` for an inactive id | The owner scan collects matching rows and propagates the first failed row in input order. The strategy layer uses previews to identify candidates for liquidation and backstop. |
+| [`PositionRow`](state.rs#L148) | A position holds signed perp and USDC legs, settled margin and a funding checkpoint. Each read pairs the row and `positionOwner` in one multicall. A nonzero owner identifies an active position even when its legs and margin are zero. | [`StateAt::position`](state.rs#L512), [`StateAt::positions`](state.rs#L531) and [`MarketReader::get_position`](queries.rs#L491). | The strategy layer sums margin. `PerpClient::close_taker` reverses the perp leg and `PerpClient::adjust_taker` reads it to explain a confirmed reduce-only refusal. |
+| [`PositionRole`](market.rs#L449) | the role a position plays, maker or taker: a band in the pool, or a directional position against it. The liquidation twins are keyed on it | the liquidation probes and sends choose it | [`MarketReader::liquidation_calldata`](market.rs#L197), which encodes the call for it; the strategy layer, when it splits a reading by side. |
+| [`PerpClient`](mod.rs#L198) | one signer on one market: a `MarketReader` plus a wallet and a pipeline that owns the next nonce. No float on its paths: `close_maker` negates the band's [`LUnits`](../units/DESIGN.md) through the type, and `transfer_usdc` sends the [`UsdcAtoms`](../units/DESIGN.md) it is given | [`PerpClient::new`](mod.rs#L251) from a [`MarketReader`](market.rs#L34) and any alloy signer | [`PerpClient::tx`](transactions.rs#L412) for a raw call, and the [writes](v1_trades/DESIGN.md), probes and transfers over it; the [`TxBuilder`](transactions.rs#L43) borrows it. The strategy layer holds one per wallet; a helper that only reads should not take it. |
+| [`TxBuilder`](transactions.rs#L43) | one transaction, not yet sent: one nonce, one hash, one typed outcome | [`PerpClient::tx`](transactions.rs#L412) | [`TxBuilder::send`](transactions.rs#L102), the only way out, which drives the pipeline and returns the receipt. Every trade on `PerpClient` goes through it, and the strategy layer uses it directly for a call the trades do not cover. Its shape, parameters first and one `send`, is what makes every failure variant a stage. |
+| [`ExactOpenTakerParams`](trades.rs#L24) | a taker open in the chain's units — margin as [`UsdcAtoms`](../units/DESIGN.md), the exposure as [`PerpDelta`](../units/DESIGN.md), the limit as the [`UsdcAtoms`](../units/DESIGN.md) a quote produces — so a figure sized to the atom cannot be handed over as the wrong asset | the caller, sizing to the atom | [`PerpClient::open_taker`](v1_trades.rs#L307), which adds the holder, the fee bound and the deadline. |
+| [`ExactAdjustTakerParams`](trades.rs#L36) | a taker adjustment in the chain's units, the margin change a [`UsdcDelta`](../units/DESIGN.md) because it can withdraw | the caller | [`PerpClient::adjust_taker`](v1_trades.rs#L354). |
+| [`ExactOpenMakerParams`](trades.rs#L51) | the band as the pool will store it: a [`TickRange`](../math/DESIGN.md) rather than two loose ticks, the depth as [`LUnits`](../units/DESIGN.md), the margin and the two deposit caps as the asset counts they are. The ticks' alignment to the spacing is the one check left to the contract | the caller, placing a band it sized itself | [`PerpClient::open_maker`](v1_trades/maker.rs#L120). The strategy layer's ladders, which already hold a `TickRange` and an `LUnits`. |
+| [`ExactAdjustMakerParams`](trades.rs#L69) | a maker adjustment in the chain's units: the margin change a [`UsdcDelta`](../units/DESIGN.md) because it can withdraw, the depth change an [`LDelta`](../units/DESIGN.md), the two limits the asset counts they are; a close is the negation of the whole liquidity | the caller, resizing a band it sized itself; `PerpClient::close_maker` builds one from the negated depth | [`PerpClient::adjust_maker`](v1_trades/maker.rs#L160). The strategy layer's makers, whose plan already holds the deltas as these types. |
+| [`StandardFees`](queries.rs#L88), [`LpFeeCurve`](queries.rs#L105) | The stock fees module's creator and insurance shares and LP curve. | [`StateAt::standard_fees`](state.rs#L1173) reads the concrete getters at one block. | The strategy layer inspects the standard implementation. |
+| [`MarketConfig`](queries.rs#L42), [`Bounds`](queries.rs#L68), [`Fees`](queries.rs#L79) | Configuration includes the EMA window, pool price, margin bounds and the maximum swap and liquidation rates guaranteed by IFees. | [`MarketReader::get_config`](queries.rs#L447) and [`MarketReader::get_snapshot`](queries.rs#L657). | The strategy layer reads the market's limits and advances its EMAs. |
+| [`MarginRatios`](state.rs#L106), [`MarginRatioTriple`](state.rs#L93) | the two kinds' margin ratios, each a [`Ratio`](../units/DESIGN.md): init, liquidation, backstop. Stored as the module's integers, so `fraction()` derives the number a person reads and nothing round-trips through a float to recover the `uint24` | [`StateAt::margin_ratios`](state.rs#L855); [`MarketReader::get_margin_ratios`](state.rs#L384) as the convenience | nothing in the crate. The strategy layer's sizing and health checks. |
+| [`MarketSnapshot`](queries.rs#L139) | Pool, index and mark prices, stored EMAs, funding and open interest share the lagged snapshot block. Its block context lets callers pin subsequent reads. | [`MarketReader::get_snapshot`](queries.rs#L657). | The strategy layer seeds its live cache and updates it from the feed. |
+| [`OpenInterest`](queries.rs#L122) | the two sides' draw as the contract accumulates it: a [`PerSide`](../units/DESIGN.md) of [`PerpAtoms`](../units/DESIGN.md), the same shape and unit as the capacity it draws on, so the two compare without a conversion; `on` reads a side and `total` the market | [`MarketReader::get_open_interest`](queries.rs#L589), from the contract's own pair | [`MarketSnapshot`](queries.rs#L139), as a field; the strategy layer's capacity gauges, which price it at a mark through `PerpAtoms::value_at`. |
+| [`SolvencyState`](state.rs#L120) | the market's solvency books at a block, as [`UsdcAtoms`](../units/DESIGN.md): the figures they are set against — every position's margin summed, the USDC the contract holds — are exact, and a comparison to the cent needs both sides exact | [`StateAt::solvency`](state.rs#L427) and [`MarketReplay::solvency`](../history/replay/DESIGN.md) | nothing in the crate. The strategy layer's solvency audits and its monitor's solvency reading. |
+| [`MarketRates`](state.rs#L130) | the rates the last touch set, as `rates()` returns them and `RatesAndEmasRefreshed` emits them: USD per perp per day as a [`FundingRate`](../units/DESIGN.md), the utilization fees as a [`PerSide`](../units/DESIGN.md) of [`UtilizationRate`](../units/DESIGN.md), the touch's timestamp and its mark, used to normalize the human daily funding fraction and to price utilization fees | [`StateAt::rates`](state.rs#L709); the `RatesAndEmasRefreshed` event carries the same four, and [`MarketReplay::rates`](../history/replay/DESIGN.md) keeps the last | The strategy layer's live cache, which reads it beside the stored EMAs and follows the event after. |
+| [`ChainDeployments`](chain.rs#L49) | the addresses a chain shares: collateral, pool manager, and the `v1.0.0` guard hook, factory, Perp implementation and `WithdrawalController` implementation, each one chain's (`Address::ZERO` where the chain has no deployment), and the block that created the factory, before which no market's configuration exists. Its guard records the market the factory created for each pool | `ChainDeployments::ARBITRUM` and `ChainDeployments::ARBITRUM_SEPOLIA` for the known chains, or the caller for another | [`ChainReader::new`](chain.rs#L162); [`ChainDeployments::serves`](chain.rs#L92), checks the hook address before reading that guard's pool registration. |
+| [`Balances`](chain.rs#L99) | one address's USDC as [`UsdcAtoms`](../units/DESIGN.md) and its ETH in wei, from one multicall; exact, so balances before and after a run subtract to the atom | [`ChainReader::get_balances`](chain.rs#L421) and `get_balances_batch`, one per address in input order; `ChainReader::balance_of` and `PerpClient::get_usdc_balance` give the USDC alone, as `UsdcAtoms` | nothing in the crate. The strategy layer's treasury, which funds and drains wallets by these figures, and its operators' receipts. |
+| `MarketImmutables` (crate-private) | a market's deployment-fixed values: pool id and tick spacing, one record because both are fixed at deployment, read once, and wanted together by the pool reads and the liquidation calldata; the hash of `poolKey()` is the pool id, as `PoolIdLibrary.toId` derives it. Geometry is cached only after the configured guard maps the pool id to the candidate address and the spacing is positive | the first read of a market, then the chain reader's cache | every read of the market, as its identity check before anything else is read, and the pool reads, the position reads and the liquidation calldata for its values; no caller |
 
 The two right-hand columns are where the type flows. A link under
 *Produced by* is the function that makes one, or the type it is built
@@ -273,15 +258,14 @@ takes `&PerpClient` to read is over-asking, and the bound is how a
 reviewer sees it.
 
 Snapshot types are filled here and defined in `math`. `StateAt::pool`
-fills a `PoolSnapshot`, `capacity` a `MarketCapacity`, `mark` a `Mark`,
-and `maker_equities` a `MakerMarketSnapshot` behind its outcomes.
+fills a `PoolSnapshot`, `capacity` a `MarketCapacity` and `mark` a `Mark`.
 The client's job is to read the right views at the right block and hand
 the inert result to pure math. No arithmetic on chain values happens
 here beyond unit scaling at the edge.
 
-The human-unit types are defined with the call that speaks them, and
-that is what settles where a type goes. The parameters and results sit in
-`trades.rs` beside the trades that take and return them; the
+The surface types are defined with the call that speaks them, and
+that is what settles where a type goes. The parameters sit in
+`trades.rs` beside the sends that take them; the
 configuration and the live snapshot in `queries.rs` beside the now-reads
 that fill them; the margin ratios and solvency in `state.rs` beside the
 pinned reads; `ChainDeployments` in `chain.rs` beside the handle it
@@ -295,8 +279,8 @@ with nothing but fields is not thereby a different kind of thing.
 
 `convert` has no rows, because it declares no types: its functions are
 edges. Every price read calls [`price_x96_to_f64`](../convert.rs#L178)
-once; the trades call [`scale_to_6dec`](../convert.rs#L48) once; the
-decoder and the maker-equity batch call [`unpack_balance_delta`](../convert.rs#L286).
+once; the decoder and the position reads call
+[`unpack_balance_delta`](../convert.rs#L286).
 The types on either side of that door do have rows: the wire side's in
 [`units`](../units/DESIGN.md), the human side's here, the exact twins in
 [`math`](../math/DESIGN.md).
@@ -314,39 +298,39 @@ passes the transport's error through.
 ## Efficiency
 
 Every read's cost, in requests, at which block, and what is cached. A
-request is one JSON-RPC call; a multicall is one request however many
-views it batches.
+request is one round trip. A JSON-RPC batch carries multiple calls in
+one request. Multicall3 executes multiple views inside one `eth_call`.
 
 | Read | Requests | Block | Cached |
 |---|---|---|---|
 | `get_pool_price`, `get_funding_rate` | 1 | head | fast layer, 2 s |
 | `get_open_interest` | 1 | head | no |
-| `get_config` | 4, plus 3 for fees and bounds on a slow-layer miss | head | slow layer, 60 s |
-| `get_snapshot` | 1 multicall + 1 pinned index, plus the slow layer on a miss | one lagged block | slow layer for fees and bounds |
+| `get_config` | 1 multicall, then the fee views in one RPC batch and the bounds on a slow-layer miss, concurrently | head | slow layer, 60 s, for the bounds |
+| `get_snapshot` | 1 multicall, then the mark (index and EMA slot, then the pricing module), the fee views in one RPC batch and the margin ratios, concurrently | one lagged block | no |
 | `state()` | 2 (block number, header) | lagged | no |
 | `state_at(n)` | 1 (header) | named | no |
-| `get_capacity`, `get_margin_ratios`, `get_pool_snapshot`, `get_mark`, `get_maker_equities`, `get_taker_healths` | `state()` plus the pinned read below | lagged | as the pinned read |
+| `state_at_head()` | 1 latest header | head | no |
+| `get_capacity`, `get_margin_ratios`, `get_pool_snapshot`, `get_mark` | `state()` plus the pinned read below | lagged | as the pinned read |
 | `StateAt::solvency`, `next_pos_id`, `pool_tick`, `collateral` | 1 each | pinned | no |
-| `StateAt::position`, `maker_band` | 1 each; plus 2 for the immutables of a cold market | pinned | immutables, forever |
+| `StateAt::position`, `maker_band` | 1 each | pinned | immutables, forever |
 | `StateAt::capacity` | 1 multicall | pinned | no |
-| `StateAt::margin_ratios` | 3 | pinned | no |
+| `StateAt::margin_ratios` | 1 module lookup, then 1 batch for maker and taker | pinned | no |
 | `StateAt::mark` | 1 multicall + 1 pinned index | pinned | no |
-| `StateAt::pool` | 1 multicall + index + bounds + bitmap, + tick words when any tick is set: 4 or 5; plus 2 for the immutables of a cold market | pinned | immutables, forever |
-| `StateAt::positions`, `owners`, `maker_bands` | 1 row multicall per chunk of at most 500 ids; 4 chunks in flight; plus 2 for the immutables of a cold market; none for no ids | pinned | immutables, forever |
-| `StateAt::maker_equities` | 1 market-wide multicall + 1 pinned index; per chunk of at most 500 ids: 1 row multicall + 1 `extsload` + 1 `eth_getProof` (or, where proofs are not served, 2 `eth_getStorageAt` per distinct band tick, 16 ticks at a time, so 32 requests in flight per chunk); 4 chunks in flight, so up to 128 storage reads at once on the fallback; plus 2 for the immutables of a cold market | pinned | immutables, forever |
-| `StateAt::taker_healths` | 1 market-wide multicall + 1 pinned index; per chunk of at most 500 ids: 1 row multicall of 3 rows per id; 4 chunks in flight | pinned | no |
-| `get_position` | 1; plus 2 for the immutables of a cold market | head | immutables, forever |
-| `get_positions_by_owner` | 1 + one `ownerOf` per id ever minted (`positionOwner` on `v1.0.0`); plus 2 for the immutables of a cold market | head | immutables, forever |
+| `StateAt::pool` | 1 multicall + index + bounds + bitmap, + tick words when any tick is set: 4 or 5 | pinned | immutables, forever |
+| `StateAt::positions`, `owners`, `maker_bands` | 1 row multicall per chunk of at most 500 ids; 4 chunks in flight; none for no ids | pinned | immutables, forever |
+| `StateAt::preview_positions` | 1 row multicall per chunk of at most 32 ids; 4 chunks in flight; none for no ids | pinned | immutables, forever |
+| `get_position` | 1 | head | immutables, forever |
+| `get_positions_by_owner` | 1 latest header, 1 for the counter, 1 row multicall per 500 ids, with up to 4 chunks in flight | head | immutables, forever |
 | `get_balances_batch` | 1 multicall | head | fast layer |
-| `get_guard_hook_perp` | 1; plus 2 for the immutables of a cold market | head | immutables, forever |
+| `get_guard_hook_perp` | 2 cold, 0 after a matching registration | head | successful registration, forever |
 | liquidation probes | 1 capped `eth_call`, plus 1 uncapped check when the cap could explain a failure | pending | no |
 
-Readers share the chain's per-market immutables cache. Concurrent cold reads can each fetch the same values.
+Market reads, USDC approval and typed trading calls share a registration check. A cold market adds `poolKey()` followed by `perps(poolId)` on the chain's guard. The chain reader and its history handle share successful registrations and pool geometry for the reader's life. Concurrent cold reads can each fetch the same values. When raising a USDC allowance to the amount the caller names, `ensure_approval` reads the ERC-1967 implementation slot at the head hash and requires the configured Perp implementation. A sufficient allowance needs no implementation read. An outstanding allowance follows the proxy across upgrades. `tape_addresses` reads the latest header, then one multicall beside the configuration logs: cold, one `eth_getLogs` from the factory block to the head, and on a capped node a newest-first walk back to the market's initialization at the reader's learned width; warm, a canonical check of the kept block and the blocks after it; nothing more when the head is the kept block or behind it. A write whose receipt shows USDC leaving the market reads the controller that served it: one `eth_getLogs` for the block's rotations, then `withdrawalController()` at the block when there was none, or at its parent (with a header read), or the block's creation logs for a market created in it.
 
-A send simulates before broadcast. The typed caller supplies the era or the sender reads the target's pool key, using a cached positive identity when present. Only a positive `v0.2.2` identification selects the ordinary simulation. A typed identity read preserves execution failures and returns a transient RPC error for other failed replies. If a raw probe reports missing block state, the send uses the pinned simulation. Other unanswered raw probes stop the send with a transient RPC error. The [HFT design](../hft/DESIGN.md) gives the pin and retry policy.
+The raw send simulates before broadcast, pinned to the head with the next block's number and time. Typed market writes check identity before using the send path. The [HFT design](../hft/DESIGN.md) gives the pin and retry policy. A liquidation probe reads the market's identity and the position's size first, and a failed read of either is a transient RPC error unless the node gave an execution answer.
 Receipt polling starts after 2 s and repeats every 2 s for up to 30 s. A sequence resync adds one `eth_getTransactionCount` before the next send.
 
-Two costs remain: `margin_ratios` makes three requests and could use one multicall. `get_positions_by_owner` scans every minted position.
+The margin-ratio batch sets the Perp as caller for each module view. `get_positions_by_owner` scans every position ever opened.
 
 ## Edges
 
@@ -367,8 +351,7 @@ Two costs remain: `margin_ratios` makes three requests and could use one multica
 - To `errors`: the variants this module produces are defined there with
   their transience; this module decides which variant a node's answer is.
 - To `contracts` and `storage`: the bindings the reads call and the slots
-  the batches read. Shapes, not policy. The raw storage reads over those
-  slots are the handle's, and crate-private.
+  the pinned reads read. Shapes, not policy.
 - To [`units`](../units/DESIGN.md): the wire side of the boundary. A
   conversion's exact argument or result is one of those types, never a
   bare integer, and the exact door carries them unconverted.
@@ -400,51 +383,36 @@ Two costs remain: `margin_ratios` makes three requests and could use one multica
   id's answer in a batch.
 - **Immutables**: a market's deployment-fixed values, read once.
 - **Fast layer, slow layer**: the state cache's two TTLs; now-reads of
-  prices, funding and balances come from the fast one, fees and bounds
+  prices, funding and balances come from the fast one and margin bounds
   from the slow one.
 - **Human unit**: USDC, perp tokens, a price, a fraction, a leverage;
   `f64`, unsuffixed. **Wire unit**: a count of atoms or a fixed-point
   encoding; a type from [`units`](../units/DESIGN.md), never a bare
   integer. **Scale**: the 6-decimal conversion; exact.
-- **Exact door**: the `Exact*` parameter types, which skip the conversion.
-  **Precision bound**: the known loss of an X96 to `f64` conversion.
+- **Exact parameters**: the `Exact*` types, in the wire's units; the one
+  submission path. **Precision bound**: the known loss of an X96 to `f64`
+  conversion.
 
 ## Debts
 
-- **`get_positions_by_owner` is a linear scan** of every id ever minted,
+- **`get_positions_by_owner` is a linear scan** of every id ever opened,
   because the chain offers no owner index. It is correct and slow; the
   ownership fold over the tape (`history`) is the right answer for anything
   above a handful of positions.
 - **`StateAt::modules` returns the contract's own `Modules` struct**, six
-  bare addresses in the binding's field names, where the replay's fold
-  keys them by `ModuleKind`. A typed set keyed by kind, shared by the read
-  and the `ModuleSet` event, is the right shape; it would retire the
-  mapping in the replay's seed and give the six addresses one home.
-- **A `v0.2.2` liquidation reads the position's size at the head**, then
-  sends the 3-arg call with it; the two are not one block, so a size the
+  bare addresses in the binding's field names. A typed set keyed by kind,
+  shared by the read and the module events, is the right shape; it would
+  give the six addresses one home.
+- **A liquidation reads the position's size at the head**, then sends
+  the call with it; the two are not one block, so a size the
   chain moves in between reverts `MaxAmtExceeded`. The contract takes an
   amount and offers no "whole" sentinel, so the read is the price of the
   shared call shape; a pinned pair would cost a header round trip on the
   liquidation path.
-- **`get_config` is four separate calls** where `get_snapshot` is one
-  batch; the older read predates the batch and has not been folded into
-  it.
 - **`MarketConfig::pool_price` sits among configuration.** A market's
   configuration should not carry a live price; it is there because an
   older read returned both at once.
-- **The human-unit open scales into its exact twin inside the trade**
-  rather than through a named conversion, so the one place the boundary is
-  crossed implicitly is the place a caller is most likely to read.
-- **`convert` still describes itself against the Zig SDK.** Its rules are its own now.
 - **Transience is by wrapping path for bare calls.** A now-read that
   fails at the transport surfaces as an ABI error the classification does
   not recognise as transient (SDK #115). Pinned reads classify correctly;
   the head reads do not yet.
-- **The deployed-era compensation lives partly here.** The maker-equity
-  batch and its three storage reads exist because the deployed contracts
-  before v1 expose no settle preview. See [v1 pinned reads](state/preview/DESIGN.md) for the v1 path.
-- **Two row shapes for one idea.** `RowOutcome` and `MakerEquityKind`
-  both say "one id's answer: a value, no row, or a failure". The second
-  predates the first and is kept so the cutover moves its three consumers
-  once; it should fold into `RowOutcome` then. The taker batch, which
-  came after both, is on `RowOutcome`.

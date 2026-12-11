@@ -16,7 +16,7 @@
 //! | [`feeds`] | Live data feeds over WebSocket: market events, block headers, event decoding |
 //! | [`hft`] | HFT infrastructure: nonce, gas, pipeline, state cache, latency, positions |
 //! | [`history`] | Historical log reads over block ranges of any length; beacon index print series |
-//! | [`math`] | Pure math: tick ↔ price, liquidity, positions, EMAs, the deployed fair price, taker swap simulation, maker settle previews |
+//! | [`math`] | Pure math: tick ↔ price, liquidity, positions, EMAs, taker capacity, taker swap simulation |
 //! | [`prelude`] | Everyday public surface, bundled for `use perpcity_sdk::prelude::*;` |
 //! | [`transport`] | Multi-endpoint RPC transport with health-aware routing |
 //!
@@ -54,32 +54,25 @@ pub(crate) mod storage;
 pub mod transport;
 pub mod units;
 
-pub use client::Books;
 #[doc(inline)]
 pub use client::{
     ARBITRUM_CHAIN_ID, ARBITRUM_POOL_MANAGER, ARBITRUM_SEPOLIA_CHAIN_ID,
-    ARBITRUM_SEPOLIA_PERP_FACTORY, ARBITRUM_SEPOLIA_POOL_MANAGER, ARBITRUM_SEPOLIA_USDC,
-    ARBITRUM_SEPOLIA_V1_PERP_FACTORY, ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
-    ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK,
-    ARBITRUM_USDC, ARBITRUM_V1_PERP_FACTORY, ARBITRUM_V1_PERP_GUARD_HOOK,
-    ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_V022_PERP_GUARD_HOOK, AdjustMakerParams,
-    AdjustMakerResult, AdjustTakerParams, AdjustTakerResult, Balances, Bounds, ChainDeployments,
-    ChainReader, Era, ExactAdjustMakerParams, ExactAdjustTakerParams, ExactOpenMakerParams,
-    ExactOpenTakerParams, Fees, LpFee, LpFeeCurve, MAX_ROW_BATCH, MakerEquityKind,
-    MakerEquityOutcome, MarginRatioTriple, MarginRatios, MarketConfig, MarketRates, MarketReader,
-    MarketSnapshot, MaxTotalFee, OpenInterest, OpenMakerParams, OpenResult, OpenTakerParams,
-    PerpClient, PositionRow, RowOutcome, SolvencyState, StateAt, StoredMarginRatios, TvlCap,
-    TxBuilder, V1_TRADE_DEADLINE, V1MakerAdjustment, V1MakerReplacement, V1TakerAdjustment,
-    V1TakerReplacement,
+    ARBITRUM_SEPOLIA_POOL_MANAGER, ARBITRUM_SEPOLIA_USDC, ARBITRUM_SEPOLIA_V1_PERP_FACTORY,
+    ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK, ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
+    ARBITRUM_SEPOLIA_V1_PERP_IMPL, ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_USDC,
+    ARBITRUM_V1_PERP_FACTORY, ARBITRUM_V1_PERP_FACTORY_BLOCK, ARBITRUM_V1_PERP_GUARD_HOOK,
+    ARBITRUM_V1_PERP_IMPL, ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL, Balances, Bounds,
+    ChainDeployments, ChainReader, ClaimStatus, ExactAdjustMakerParams, ExactAdjustTakerParams,
+    ExactMoveMakerParams, ExactOpenMakerParams, ExactOpenTakerParams, ExitRateLimit, Fees,
+    LpFeeCurve, MAX_ROW_BATCH, MarginRatioTriple, MarginRatios, MarketConfig, MarketRates,
+    MarketReader, MarketSnapshot, MaxTotalFee, OpenInterest, PerpClient, PositionRow, RowOutcome,
+    SolvencyState, StandardFees, StateAt, TvlCap, TxBuilder, V1_TRADE_DEADLINE, V1Authority,
+    V1ClaimRelease, V1Collection, V1FeeFund, V1MakerAdjustment, V1MakerReplacement,
+    V1TakerAdjustment, V1TakerReplacement, WithdrawalClaim, WithdrawalControllerState,
 };
 
 #[doc(inline)]
-pub use contracts::{
-    AdjustMakerParams as ContractAdjustMakerParams, AdjustTakerParams as ContractAdjustTakerParams,
-    IBeacon, IERC20, IFees, IFunding, IMarginRatios, IMulticall3, IPoolManagerState, IPriceImpact,
-    IPricing, Modules, OpenMakerParams as ContractOpenMakerParams,
-    OpenTakerParams as ContractOpenTakerParams, Perp, PerpDeployedEvents, PerpFactory, PoolKey,
-};
+pub use contracts::{IERC20, IMulticall3, IPoolManagerState};
 
 #[doc(inline)]
 pub use feeds::{
@@ -93,6 +86,9 @@ pub use errors::{
 };
 
 #[doc(inline)]
+pub use history::TakerCheckpoints;
+
+#[doc(inline)]
 pub use hft::gas::{GasLimits, Urgency};
 
 #[doc(inline)]
@@ -100,27 +96,16 @@ pub use transport::{config::TransportConfig, provider::HftTransport};
 
 #[doc(inline)]
 pub use units::{
-    Earnings, Factor, FeeGrowth, Funding, FundingCorrection, FundingPerSqrtPrice,
-    FundingPerSqrtPriceX192, FundingRate, LDelta, LUnits, PerSide, PerpAtoms, PerpDelta, Price,
-    Ratio, Share, Side, SqrtPrice, UsdcAtoms, UsdcDelta, UtilizationRate,
+    Earnings, Factor, FeeGrowth, Funding, FundingCorrection, FundingPerSqrtPriceX192, FundingRate,
+    LDelta, LUnits, PerSide, PerpAtoms, PerpDelta, Price, Ratio, Share, Side, SqrtPrice, UsdcAtoms,
+    UsdcDelta, UtilizationRate,
 };
 
 #[doc(inline)]
-pub use math::{BlockContext, LiquidationPrices};
+pub use math::BlockContext;
 
 #[doc(inline)]
-pub use math::pricing::{
-    BeaconIndex, Emas, Mark, PricePair, calculate_emas, fair_price, fair_price_f64,
-};
-
-#[doc(inline)]
-pub use math::maker_equity::{
-    AccrualInputs, AccruedMakerSnapshot, CloseRefusal, FullClose, MakerEquityBreakdown,
-    MakerMarketSnapshot, MakerState, Remainder, TickFunding,
-};
-
-#[doc(inline)]
-pub use math::taker::{TakerHealth, TakerMarketSnapshot, TakerState};
+pub use math::pricing::{BeaconIndex, Emas, Mark, PricePair, calculate_emas};
 
 #[doc(inline)]
 pub use math::tick::{
@@ -144,6 +129,6 @@ pub use math::range::{MakerBand, TickRange};
 
 #[doc(inline)]
 pub use math::liquidity::{
-    amounts_for_liquidity, estimate_liquidity, liquidity_change_delta, liquidity_for_target_ratio,
+    MakerLimits, amounts_for_liquidity, estimate_liquidity, liquidity_change_delta, maker_limits,
     margin_for_liquidity,
 };

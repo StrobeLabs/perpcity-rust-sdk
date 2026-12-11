@@ -83,10 +83,6 @@ impl TickRange {
     }
 
     /// Whether `tick` is exactly one of the bounds.
-    ///
-    /// The deployed contracts corrupt a tick's funding accumulator when a
-    /// swap stops exactly on it, so this is the question a funding audit
-    /// asks of a range.
     pub const fn is_boundary(&self, tick: i32) -> bool {
         tick == self.lower || tick == self.upper
     }

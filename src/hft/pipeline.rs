@@ -363,7 +363,7 @@ mod tests {
             to: [0xAA; 20],
             calldata: vec![0x01, 0x02, 0x03],
             value: 0,
-            gas_limit: GasLimits::OPEN_TAKER,
+            gas_limit: GasLimits::V1_OPEN_TAKER,
             urgency: Urgency::Normal,
         }
     }
@@ -375,7 +375,7 @@ mod tests {
 
         let p1 = pipe.prepare(test_request(), &gc, 0).unwrap();
         assert_eq!(p1.nonce, 10);
-        assert_eq!(p1.gas_limit, GasLimits::OPEN_TAKER);
+        assert_eq!(p1.gas_limit, GasLimits::V1_OPEN_TAKER);
         assert_eq!(p1.gas_fees.base_fee, BASE_FEE);
 
         let p2 = pipe.prepare(test_request(), &gc, 0).unwrap();

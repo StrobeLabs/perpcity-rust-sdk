@@ -86,10 +86,10 @@ pub enum TransactionError {
         pos_id: U256,
     },
 
-    /// A `v1.0.0` maker close mined, but the contract adjusted the band
+    /// A maker close mined, but the contract adjusted the band
     /// instead of removing it: the band held more liquidity than the close
     /// read, so the position is still open. Gas was burned.
-    /// [`PerpClient::close_maker_v1`](crate::PerpClient::close_maker_v1)
+    /// [`PerpClient::close_maker`](crate::PerpClient::close_maker)
     /// removes the liquidity it reads, so the band changed between that
     /// read and the block the close landed in. Transient: a retry reads
     /// the liquidity again.
@@ -139,23 +139,23 @@ pub enum TransactionError {
         source: TransportError,
     },
 
-    /// A replacement of a stuck `v1.0.0` trade did not establish which
+    /// A replacement of a stuck trade did not establish which
     /// transaction at the nonce mined, so `original` can still land.
     /// Every failure of
-    /// [`PerpClient::replace_v1_taker`](crate::PerpClient::replace_v1_taker)
-    /// or [`PerpClient::replace_v1_maker`](crate::PerpClient::replace_v1_maker)
+    /// [`PerpClient::replace_taker`](crate::PerpClient::replace_taker)
+    /// or [`PerpClient::replace_maker`](crate::PerpClient::replace_maker)
     /// after the call to it, other than a refusal, a parsed receipt or a
     /// used nonce, is this variant.
     ///
-    /// A market of another build, refused before `original` is looked
-    /// up, is this variant too, with the era error as `source`: nothing
-    /// about `original` was read, and the method does not replace on that
-    /// market.
+    /// A market this crate does not serve, refused before `original` is
+    /// looked up, is this variant too, with the identity error as
+    /// `source`: nothing about `original` was read, and the method does
+    /// not replace on that market.
     ///
     /// The transience, [`Self::revert_class`] and [`Self::is_revert`]
     /// follow `source`: a preflight revert such as `MaxAmtExceeded` keeps
     /// its class, an RPC failure or a receipt timeout is transient, and an
-    /// era refusal is not. With no `source`, no receipt came before the
+    /// identity refusal is not. With no `source`, no receipt came before the
     /// timeout: transient. [`Self::hash_to_replace`] gives the hash to
     /// replace again.
     #[error(
@@ -282,8 +282,8 @@ pub enum TransactionError {
     },
 
     /// A stuck transaction that
-    /// [`PerpClient::replace_v1_taker`](crate::PerpClient::replace_v1_taker)
-    /// or [`PerpClient::replace_v1_maker`](crate::PerpClient::replace_v1_maker)
+    /// [`PerpClient::replace_taker`](crate::PerpClient::replace_taker)
+    /// or [`PerpClient::replace_maker`](crate::PerpClient::replace_maker)
     /// does not sign again, for `reason`. Nothing was signed or sent. Not
     /// transient. When [`NotReplaceableReason::original_can_land`] holds,
     /// `tx_hash` can still land and the error is
@@ -429,7 +429,7 @@ impl TransactionError {
     }
 
     /// Which hash to give
-    /// [`PerpClient::replace_v1_taker`](crate::PerpClient::replace_v1_taker)
+    /// [`PerpClient::replace_taker`](crate::PerpClient::replace_taker)
     /// to replace the same trade again; not whether to. A caller checks
     /// that a retry can help first: [`PerpCityError::is_transient`], and
     /// [`Self::revert_class`] for a preflight revert. A cause that is not
@@ -446,12 +446,9 @@ impl TransactionError {
     /// - `ReplacementUnconfirmed` with no replacement, or one that the node
     ///   refused: `original`.
     ///
-    /// `None` means this error gives no next hash: a `ReplacementUnconfirmed`
-    /// whose `source` refuses the market's build
-    /// ([`ContractError::UnsupportedEra`] or
-    /// [`ContractError::UnknownBuild`]), a used nonce, a mined receipt, a
-    /// refusal (`NotReplaceable`, which names the hash it was given) and
-    /// every other error. After [`NotReplaceableReason::InFlight`], wait
+    /// `None` means this error gives no next hash: an unknown build, a used nonce, a mined
+    /// receipt, a refusal (`NotReplaceable`, which names the hash it was
+    /// given) and every other error. After [`NotReplaceableReason::InFlight`], wait
     /// for the result of the send that is still active; after
     /// [`NotReplaceableReason::UnknownToNode`], keep the hashes you know
     /// and check their receipts or the position's state.
@@ -465,9 +462,7 @@ impl TransactionError {
                 ..
             } if matches!(
                 source.as_ref(),
-                PerpCityError::Contract(
-                    ContractError::UnsupportedEra { .. } | ContractError::UnknownBuild { .. }
-                )
+                PerpCityError::Contract(ContractError::UnknownBuild { .. })
             ) =>
             {
                 None

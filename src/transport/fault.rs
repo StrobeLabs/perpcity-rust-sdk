@@ -219,26 +219,29 @@ pub(crate) fn execution_evidence(resp: &ErrorPayload) -> Option<ExecutionEvidenc
                     self.read_hex(text);
                 }
             } else {
-                self.visit(value);
+                self.visit(value, explicit_revert);
             }
         }
 
-        fn visit(&mut self, value: &Value) {
+        /// Read a nested envelope. An object directly under a revert
+        /// carries its data even without a code or message of its own
+        /// (`{"data": "0x…"}`); an array's items do not inherit the revert.
+        fn visit(&mut self, value: &Value, under_revert: bool) {
             match value {
                 Value::Array(items) if !items.iter().any(request_shaped) => {
                     for item in items {
-                        self.visit(item);
+                        self.visit(item, false);
                     }
                 }
                 Value::Object(fields) if !request_shaped(value) => {
                     let code = fields.get("code").and_then(Value::as_i64);
                     let message = fields.get("message").and_then(Value::as_str);
-                    let explicit_revert = self.read_error(code, message);
+                    let explicit_revert = self.read_error(code, message) || under_revert;
                     if let Some(value) = fields.get("data") {
                         self.read_data(value, explicit_revert);
                     }
                     if let Some(value) = fields.get("originalError") {
-                        self.visit(value);
+                        self.visit(value, false);
                     }
                 }
                 _ => {}

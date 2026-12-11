@@ -2,14 +2,14 @@
 //!
 //! Maps 4-byte error selectors from the PerpCity contracts to human-readable
 //! names, and says what a typed revert means for a retry ([`RevertClass`]).
-//! The selector values are taken from the generated `sol!` bindings
-//! (`Perp`, `PerpV022`, `PerpFactory` and the `v1` error types), so they
-//! cannot drift from the contracts' `Errors.sol`. The standard Solidity
-//! `Error(string)` and `Panic(uint256)` selectors are included as well.
+//! The selector values are taken from the generated `sol!` bindings of
+//! `v1.0.0` (its `Perp`, `PerpFactory` and `PerpGuardHook`), so they
+//! cannot drift from the contracts' `Errors.sol`. The V4 liquidity cast
+//! error and the standard Solidity errors also have names here.
 
 use alloy::sol_types::SolError;
 
-use crate::contracts::{Perp, PerpFactory, PerpV022, v1};
+use crate::contracts::{IPoolManagerState, v1};
 
 /// `Error(string)` — the standard Solidity revert-string selector.
 const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
@@ -21,98 +21,76 @@ const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 /// Driven off the generated binding selectors so the mapping stays in sync
 /// with the frozen contracts.
 fn name_for_selector(selector: [u8; 4]) -> Option<&'static str> {
-    // Perp errors (libraries/Errors.sol).
     let table: &[([u8; 4], &str)] = &[
-        (Perp::Abdicated::SELECTOR, "Abdicated"),
-        (Perp::ZeroDelta::SELECTOR, "ZeroDelta"),
-        (Perp::MinAmtUnmet::SELECTOR, "MinAmtUnmet"),
-        (Perp::MarginTooLow::SELECTOR, "MarginTooLow"),
-        (Perp::NoSystemFunds::SELECTOR, "NoSystemFunds"),
-        (Perp::ZeroLiquidity::SELECTOR, "ZeroLiquidity"),
-        (Perp::MaxAmtExceeded::SELECTOR, "MaxAmtExceeded"),
-        (Perp::NegativeEquity::SELECTOR, "NegativeEquity"),
-        (Perp::NegativeMargin::SELECTOR, "NegativeMargin"),
-        (Perp::NotPoolManager::SELECTOR, "NotPoolManager"),
-        (Perp::NotLiquidatable::SELECTOR, "NotLiquidatable"),
-        (Perp::NonMakerPosition::SELECTOR, "NonMakerPosition"),
-        (Perp::NonTakerPosition::SELECTOR, "NonTakerPosition"),
-        (Perp::TicksOutOfBounds::SELECTOR, "TicksOutOfBounds"),
-        (Perp::DataNotTimelocked::SELECTOR, "DataNotTimelocked"),
-        (Perp::MarginRatioTooLow::SELECTOR, "MarginRatioTooLow"),
-        (Perp::DataAlreadyPending::SELECTOR, "DataAlreadyPending"),
-        (Perp::PriceImpactTooHigh::SELECTOR, "PriceImpactTooHigh"),
-        (Perp::TimelockNotExpired::SELECTOR, "TimelockNotExpired"),
-        (Perp::UnauthorizedCaller::SELECTOR, "UnauthorizedCaller"),
-        (Perp::PositionDoesNotExist::SELECTOR, "PositionDoesNotExist"),
         (
-            Perp::LongUtilizationExceeded::SELECTOR,
-            "LongUtilizationExceeded",
+            IPoolManagerState::SafeCastOverflow::SELECTOR,
+            "SafeCastOverflow",
+        ),
+        // Perp errors (libraries/Errors.sol).
+        (v1::Perp::Abdicated::SELECTOR, "Abdicated"),
+        (v1::Perp::ZeroDelta::SELECTOR, "ZeroDelta"),
+        (v1::Perp::MinAmtUnmet::SELECTOR, "MinAmtUnmet"),
+        (v1::Perp::MarginTooLow::SELECTOR, "MarginTooLow"),
+        (v1::Perp::NoSystemFunds::SELECTOR, "NoSystemFunds"),
+        (v1::Perp::ZeroLiquidity::SELECTOR, "ZeroLiquidity"),
+        (v1::Perp::MaxAmtExceeded::SELECTOR, "MaxAmtExceeded"),
+        (v1::Perp::NegativeEquity::SELECTOR, "NegativeEquity"),
+        (v1::Perp::NegativeMargin::SELECTOR, "NegativeMargin"),
+        (v1::Perp::NotPoolManager::SELECTOR, "NotPoolManager"),
+        (v1::Perp::NotLiquidatable::SELECTOR, "NotLiquidatable"),
+        (v1::Perp::NonMakerPosition::SELECTOR, "NonMakerPosition"),
+        (v1::Perp::NonTakerPosition::SELECTOR, "NonTakerPosition"),
+        (v1::Perp::TicksOutOfBounds::SELECTOR, "TicksOutOfBounds"),
+        (v1::Perp::MarginRatioTooLow::SELECTOR, "MarginRatioTooLow"),
+        (v1::Perp::PriceImpactTooHigh::SELECTOR, "PriceImpactTooHigh"),
+        (v1::Perp::UnauthorizedCaller::SELECTOR, "UnauthorizedCaller"),
+        (
+            v1::Perp::PositionDoesNotExist::SELECTOR,
+            "PositionDoesNotExist",
         ),
         (
-            Perp::ShortUtilizationExceeded::SELECTOR,
-            "ShortUtilizationExceeded",
-        ),
-        (
-            Perp::InsufficientLiquidityToFill::SELECTOR,
+            v1::Perp::InsufficientLiquidityToFill::SELECTOR,
             "InsufficientLiquidityToFill",
         ),
         // PerpFactory errors (IPerpFactory). NotPoolManager is shared with Perp.
         (
-            PerpFactory::StartingPriceTooLow::SELECTOR,
-            "StartingPriceTooLow",
+            v1::PerpFactory::EmaWindowTooLow::SELECTOR,
+            "EmaWindowTooLow",
         ),
         (
-            PerpFactory::StartingPriceTooHigh::SELECTOR,
-            "StartingPriceTooHigh",
-        ),
-        (PerpFactory::EmaWindowTooLow::SELECTOR, "EmaWindowTooLow"),
-        (
-            PerpFactory::InvalidPerpImplementation::SELECTOR,
+            v1::PerpFactory::InvalidPerpImplementation::SELECTOR,
             "InvalidPerpImplementation",
         ),
-        (PerpFactory::NotProtocolOwner::SELECTOR, "NotProtocolOwner"),
-        // v0.2.2-upgradeable: Errors.sol additions, the guard hook, the proxy.
-        (PerpV022::NoSurplus::SELECTOR, "NoSurplus"),
-        (PerpV022::ZeroAddress::SELECTOR, "ZeroAddress"),
         (
-            PerpV022::UnauthorizedPoolAction::SELECTOR,
-            "UnauthorizedPoolAction",
+            v1::PerpFactory::NotProtocolOwner::SELECTOR,
+            "NotProtocolOwner",
         ),
+        // Recovery, the zero address, the proxy.
+        (v1::Perp::NoSurplus::SELECTOR, "NoSurplus"),
+        (v1::Perp::ZeroAddress::SELECTOR, "ZeroAddress"),
         (
-            PerpV022::ERC1967InvalidImplementation::SELECTOR,
+            v1::Perp::ERC1967InvalidImplementation::SELECTOR,
             "ERC1967InvalidImplementation",
         ),
-        (PerpV022::ERC1967NonPayable::SELECTOR, "ERC1967NonPayable"),
+        (v1::Perp::ERC1967NonPayable::SELECTOR, "ERC1967NonPayable"),
         (
-            PerpV022::UUPSUnauthorizedCallContext::SELECTOR,
+            v1::Perp::UUPSUnauthorizedCallContext::SELECTOR,
             "UUPSUnauthorizedCallContext",
         ),
         (
-            PerpV022::UUPSUnsupportedProxiableUUID::SELECTOR,
+            v1::Perp::UUPSUnsupportedProxiableUUID::SELECTOR,
             "UUPSUnsupportedProxiableUUID",
         ),
         (
-            PerpV022::InvalidInitialization::SELECTOR,
+            v1::Perp::InvalidInitialization::SELECTOR,
             "InvalidInitialization",
         ),
-        // Solady ERC721, inherited by both builds.
-        (Perp::TokenDoesNotExist::SELECTOR, "TokenDoesNotExist"),
-        (Perp::NotOwnerNorApproved::SELECTOR, "NotOwnerNorApproved"),
+        // The guard hook.
         (
-            Perp::TransferToZeroAddress::SELECTOR,
-            "TransferToZeroAddress",
+            v1::PerpGuardHook::UnauthorizedPoolAction::SELECTOR,
+            "UnauthorizedPoolAction",
         ),
-        (
-            Perp::TransferFromIncorrectOwner::SELECTOR,
-            "TransferFromIncorrectOwner",
-        ),
-        (
-            Perp::TransferToNonERC721ReceiverImplementer::SELECTOR,
-            "TransferToNonERC721ReceiverImplementer",
-        ),
-        // v1.0.0: the errors only in its Errors.sol, 29 rows here;
-        // `EmaWindowTooLow` has the earlier factory's row above (same
-        // selector). The errors shared with earlier builds are above.
+        // The rest of Errors.sol.
         (
             v1::Perp::AggregateSwapFeesTooHigh::SELECTOR,
             "AggregateSwapFeesTooHigh",
@@ -163,7 +141,7 @@ fn name_for_selector(selector: [u8; 4]) -> Option<&'static str> {
         (v1::Perp::ZeroAmount::SELECTOR, "ZeroAmount"),
         (v1::Perp::ZeroCapacity::SELECTOR, "ZeroCapacity"),
         (v1::Perp::ZeroWindow::SELECTOR, "ZeroWindow"),
-        // v1.0.0: the proxy and ownership bases, and the factory.
+        // The proxy and ownership bases, and the factory.
         (v1::Perp::AddressEmptyCode::SELECTOR, "AddressEmptyCode"),
         (v1::Perp::FailedCall::SELECTOR, "FailedCall"),
         (v1::Perp::NotInitializing::SELECTOR, "NotInitializing"),
@@ -192,10 +170,9 @@ fn name_for_selector(selector: [u8; 4]) -> Option<&'static str> {
 
 /// What a typed revert says about trying the call again.
 ///
-/// Five `v1.0.0` errors are not an [`Answer`](Self::Answer): none of them
-/// exists in an earlier build, so every revert of a legacy or `v0.2.2`
-/// market stays an answer. The class comes from the selector alone; what
-/// a caller does with it also depends on the call that reverted.
+/// Five errors are not an [`Answer`](Self::Answer). The class comes from
+/// the selector alone; what a caller does with it also depends on the call
+/// that reverted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RevertClass {
@@ -205,6 +182,7 @@ pub enum RevertClass {
     /// A later attempt can pass with no change to the caller's intent, but
     /// not with the same calldata or not at once. Transient.
     ///
+    /// - `ClaimNotReady`: the pending claim can release after its challenge window.
     /// - `DeadlineExpired`: the call ran after its `deadline`. The same
     ///   calldata always fails again: a retry builds the call again with a
     ///   new deadline.
@@ -246,8 +224,8 @@ impl RevertClass {
 }
 
 /// The [`RevertClass`] of a 4-byte error selector. A selector that is not
-/// one of the five `v1.0.0` errors named in [`RevertClass`], known or not,
-/// is an [`RevertClass::Answer`].
+/// one of the errors named in [`RevertClass`], known or not, is an
+/// [`RevertClass::Answer`].
 ///
 /// ```
 /// use alloy::sol_types::SolError;
@@ -259,9 +237,9 @@ impl RevertClass {
 /// ```
 pub fn revert_class(selector: [u8; 4]) -> RevertClass {
     match selector {
-        v1::Perp::StaleBeaconIndex::SELECTOR | v1::Perp::DeadlineExpired::SELECTOR => {
-            RevertClass::Transient
-        }
+        v1::WithdrawalController::ClaimNotReady::SELECTOR
+        | v1::Perp::StaleBeaconIndex::SELECTOR
+        | v1::Perp::DeadlineExpired::SELECTOR => RevertClass::Transient,
         v1::Perp::BeaconIndexUnreadable::SELECTOR | v1::Perp::PriceOutsideRange::SELECTOR => {
             RevertClass::BeaconFault
         }
@@ -367,15 +345,16 @@ mod tests {
     #[test]
     fn decode_binding_selectors() {
         // Driven off the generated bindings so this can't drift from Errors.sol.
-        let (name, _) = decode_revert_data(&sel_hex(Perp::ZeroDelta::SELECTOR)).unwrap();
+        let (name, _) = decode_revert_data(&sel_hex(v1::Perp::ZeroDelta::SELECTOR)).unwrap();
         assert_eq!(name, "ZeroDelta");
 
-        let (name, _) = decode_revert_data(&sel_hex(Perp::PositionDoesNotExist::SELECTOR)).unwrap();
+        let (name, _) =
+            decode_revert_data(&sel_hex(v1::Perp::PositionDoesNotExist::SELECTOR)).unwrap();
         assert_eq!(name, "PositionDoesNotExist");
 
         let (name, _) =
-            decode_revert_data(&sel_hex(PerpFactory::StartingPriceTooLow::SELECTOR)).unwrap();
-        assert_eq!(name, "StartingPriceTooLow");
+            decode_revert_data(&sel_hex(v1::PerpFactory::EmaWindowTooLow::SELECTOR)).unwrap();
+        assert_eq!(name, "EmaWindowTooLow");
 
         let (name, _) = decode_revert_data("0xb7cc5070").unwrap();
         assert_eq!(name, "UnauthorizedPoolAction");
@@ -383,8 +362,6 @@ mod tests {
         assert_eq!(name, "NoSurplus");
         let (name, _) = decode_revert_data("0xa457695f").unwrap();
         assert_eq!(name, "InvalidPerpImplementation");
-        let (name, _) = decode_revert_data("0xceea21b6").unwrap();
-        assert_eq!(name, "TokenDoesNotExist");
     }
 
     #[test]
@@ -408,90 +385,26 @@ mod tests {
 
     #[test]
     fn extract_revert_from_alloy_error() {
-        let sel = sel_hex(Perp::ZeroDelta::SELECTOR);
+        let sel = sel_hex(v1::Perp::ZeroDelta::SELECTOR);
         let error = format!(
             r#"server returned an error response: error code 3: execution reverted, data: "{sel}""#
         );
         let (name, selector, data) = try_extract_revert(&error).unwrap();
         assert_eq!(name, "ZeroDelta");
-        assert_eq!(selector, Perp::ZeroDelta::SELECTOR);
+        assert_eq!(selector, v1::Perp::ZeroDelta::SELECTOR);
         assert!(data.is_none()); // no extra params beyond selector
     }
 
     #[test]
     fn extract_revert_with_params() {
         // A selector followed by 32 bytes of ABI-encoded params.
-        let sel = sel_hex(Perp::MarginTooLow::SELECTOR);
+        let sel = sel_hex(v1::Perp::MarginTooLow::SELECTOR);
         let params = "0".repeat(64);
         let error = format!(r#"execution reverted, data: "{sel}{params}""#);
         let (name, selector, data) = try_extract_revert(&error).unwrap();
         assert_eq!(name, "MarginTooLow");
-        assert_eq!(selector, Perp::MarginTooLow::SELECTOR);
+        assert_eq!(selector, v1::Perp::MarginTooLow::SELECTOR);
         assert!(data.is_some());
-    }
-
-    /// The 30 errors that only `v1.0.0`'s `Errors.sol` has.
-    const V1_ONLY: [&str; 30] = [
-        "AggregateSwapFeesTooHigh",
-        "AlreadyInitialized",
-        "AmountNotDecreased",
-        "BeaconIndexUnreadable",
-        "ClaimIsPaused",
-        "ClaimNotPaused",
-        "ClaimNotPending",
-        "ClaimNotReady",
-        "DeadlineExpired",
-        "DonationsRestricted",
-        "EmaWindowTooLow",
-        "HealthNotImproved",
-        "IdenticalTicks",
-        "InvalidCallbackAction",
-        "LongCloseCapacityExceeded",
-        "MarginTooHigh",
-        "MaxTotalFeeExceeded",
-        "NotGovernor",
-        "NotGuardian",
-        "NotPerp",
-        "PriceOutsideRange",
-        "ReduceOnlyViolated",
-        "ReleasesArePaused",
-        "ShortCloseCapacityExceeded",
-        "StaleBeaconIndex",
-        "TvlCapExceeded",
-        "WindowNotIncreased",
-        "ZeroAmount",
-        "ZeroCapacity",
-        "ZeroWindow",
-    ];
-
-    /// The errors of the `v1.0.0` proxy and ownership bases that no earlier
-    /// binding has.
-    const V1_BASES: [&str; 6] = [
-        "AddressEmptyCode",
-        "FailedCall",
-        "NotInitializing",
-        "NewOwnerIsZeroAddress",
-        "NoHandoverRequest",
-        "Unauthorized",
-    ];
-
-    /// Every selector of an earlier build's binding, with its name.
-    fn earlier_errors() -> Vec<([u8; 4], &'static str)> {
-        let mut all = Vec::new();
-        for (selectors, names) in [
-            (Perp::PerpErrors::SELECTORS, Perp::PerpErrors::VARIANT_NAMES),
-            (
-                PerpV022::PerpV022Errors::SELECTORS,
-                PerpV022::PerpV022Errors::VARIANT_NAMES,
-            ),
-            (
-                PerpFactory::PerpFactoryErrors::SELECTORS,
-                PerpFactory::PerpFactoryErrors::VARIANT_NAMES,
-            ),
-        ] {
-            all.extend(selectors.iter().copied().zip(names.iter().copied()));
-        }
-        all
     }
 
     #[test]
@@ -518,54 +431,13 @@ mod tests {
         }
     }
 
-    /// The v1-only market errors are the 30 of `V1_ONLY` plus the six of the
-    /// bases: every other `v1.0.0` market error has an earlier market
-    /// binding with its selector. (`EmaWindowTooLow` was a factory error
-    /// before `v1.0.0` moved it into the market's `Errors.sol`.)
     #[test]
-    fn v1_only_errors_are_the_thirty_and_the_bases() {
-        let earlier: Vec<[u8; 4]> = Perp::PerpErrors::SELECTORS
-            .iter()
-            .chain(PerpV022::PerpV022Errors::SELECTORS)
-            .copied()
-            .collect();
-        let mut only: Vec<&str> = v1::Perp::PerpErrors::SELECTORS
-            .iter()
-            .zip(v1::Perp::PerpErrors::VARIANT_NAMES)
-            .filter(|(s, _)| !earlier.contains(s))
-            .map(|(_, n)| *n)
-            .collect();
-        only.sort_unstable();
-        let mut expected: Vec<&str> = V1_ONLY.iter().chain(&V1_BASES).copied().collect();
-        expected.sort_unstable();
-        assert_eq!(only, expected);
-        for name in V1_ONLY.iter().chain(&V1_BASES) {
-            let selector = v1::Perp::PerpErrors::SELECTORS[v1::Perp::PerpErrors::VARIANT_NAMES
-                .iter()
-                .position(|n| n == name)
-                .unwrap()];
-            assert_eq!(decode_revert_data(&sel_hex(selector)).unwrap().0, *name);
-        }
-    }
-
-    /// Every selector of an earlier build decodes to the name it had and is
-    /// an answer: the v1 rows change nothing for a legacy or v0.2.2 market.
-    #[test]
-    fn earlier_errors_keep_their_names_and_are_answers() {
-        for (selector, name) in earlier_errors() {
-            assert_eq!(
-                name_for_selector(selector),
-                Some(name),
-                "{}",
-                sel_hex(selector)
-            );
-            assert_eq!(revert_class(selector), RevertClass::Answer, "{name}");
-        }
-    }
-
-    #[test]
-    fn five_v1_errors_are_not_answers() {
+    fn v1_revert_classes_cover_every_bound_error() {
         let classes = [
+            (
+                v1::WithdrawalController::ClaimNotReady::SELECTOR,
+                RevertClass::Transient,
+            ),
             (v1::Perp::StaleBeaconIndex::SELECTOR, RevertClass::Transient),
             (v1::Perp::DeadlineExpired::SELECTOR, RevertClass::Transient),
             (

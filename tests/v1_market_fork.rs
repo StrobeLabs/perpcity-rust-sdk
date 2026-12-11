@@ -169,10 +169,10 @@ async fn w12_module_answers() {
                     let cap = MarketCapacity {
                         capacity: sides("cap_long", "cap_short"),
                         open_interest: sides("oi_long", "oi_short"),
-                        close_capacity: Some(Default::default()),
+                        close_capacity: Default::default(),
                         ..Default::default()
                     };
-                    let util = |side| U256::from(cap.utilization_e6(side).unwrap());
+                    let util = |side| U256::from(cap.utilization_e6(side));
                     (
                         util(Side::Long),
                         util(Side::Short),
@@ -261,7 +261,7 @@ async fn market_reads_match_raw_views() {
         (cap.capacity.long.atoms(), cap.capacity.short.atoms()),
         (band.long, band.short)
     );
-    let depth = cap.close_capacity.unwrap();
+    let depth = cap.close_capacity;
     assert_eq!(state.physical_close_capacity().await.unwrap(), depth);
     assert_ne!(
         close.longClose, close.shortClose,
@@ -277,7 +277,8 @@ async fn market_reads_match_raw_views() {
         (U256::from(close.longClose), U256::from(close.shortClose))
     );
     // Change only cFee in the first packed word of the local Fees instance.
-    let old_fee = config.fees.creator_fee.e6();
+    let old_max = config.fees.max_swap_fee.e6();
+    let old_fee = state.standard_fees().await.unwrap().creator_fee.e6();
     let new_fee = old_fee + 1;
     let packed = w.provider.get_storage_at(FEES, U256::ZERO).await.unwrap();
     assert_eq!((packed & U256::from(0xffffff)).to::<u32>(), old_fee);
@@ -295,12 +296,19 @@ async fn market_reads_match_raw_views() {
         .await
         .unwrap();
     assert_eq!(
-        market.get_config().await.unwrap().fees.creator_fee.e6(),
-        new_fee
+        market.get_config().await.unwrap().fees.max_swap_fee.e6(),
+        old_max + 1
     );
     assert_eq!(
-        market.get_snapshot().await.unwrap().0.fees.creator_fee.e6(),
-        old_fee
+        market
+            .get_snapshot()
+            .await
+            .unwrap()
+            .0
+            .fees
+            .max_swap_fee
+            .e6(),
+        old_max
     );
     let _: Value = w
         .provider
@@ -308,8 +316,15 @@ async fn market_reads_match_raw_views() {
         .await
         .unwrap();
     assert_eq!(
-        market.get_snapshot().await.unwrap().0.fees.creator_fee.e6(),
-        new_fee
+        market
+            .get_snapshot()
+            .await
+            .unwrap()
+            .0
+            .fees
+            .max_swap_fee
+            .e6(),
+        old_max + 1
     );
 
     // Return controlled index observations from the local beacon. The real

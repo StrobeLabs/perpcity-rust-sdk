@@ -4,14 +4,20 @@ Rust SDK for the [PerpCity](https://perp.city) perpetual futures protocol on Arb
 
 ## Installation
 
+The crate is not on crates.io: depend on the repository, pinned to a release tag.
+
 ```toml
 [dependencies]
-perpcity-sdk = "0.2"
+perpcity-sdk = { git = "https://github.com/StrobeLabs/perpcity-rust-sdk", tag = "v0.15.0" }
 ```
+
+It serves contracts `v1.0.0`. The SDK checks that the chain's guard hook maps the market's pool id to its address before reading positions, approving USDC or trading. A mismatched hook or registration gives `ContractError::UnknownBuild`. The registration identifies the factory-created proxy. Its owner can upgrade the implementation until upgrades are abdicated. Before increasing USDC allowance the SDK reads the ERC-1967 implementation at the latest header's hash and requires the configured `v1_perp_impl`. An allowance already granted applies to the proxy across upgrades. Historical event scans decode the v1.0.0 ABI and include `Upgraded` events. A scan does not verify each implementation that served the requested interval.
+
+To discover markets, scan `PerpCreated` events emitted by the configured v1 factory. For a known pool ID, the configured guard’s `perps(poolId)` returns its registered proxy. Pass that address to `ChainReader::market`.
 
 ## Quickstart
 
-**Prerequisites:** Rust 1.85+, an Arbitrum Sepolia RPC (the public endpoint works fine).
+**Prerequisites:** Rust 1.94.1+ (the examples' locked AWS dependencies need it; the library alone builds on 1.91, without the `aws` feature), an Arbitrum Sepolia RPC (the public endpoint works fine), and a `v1.0.0` market.
 
 1. Clone and create a `.env` file:
 
@@ -49,12 +55,13 @@ All examples load configuration from `.env` automatically via `dotenvy`.
 
 | Example | Run | What it does |
 |---------|-----|-------------|
-| **quickstart** | `cargo run --example quickstart` | Open a 2x long, close it. ~20 lines of setup. |
+| **quickstart** | `cargo run --example quickstart` | Open a long, close it, and read whether the close was paid or escrowed. |
 | **open_position** | `cargo run --example open_position` | Full taker lifecycle: market data, open, monitor PnL/funding/liquidation, close. |
-| **market_maker** | `cargo run --example market_maker` | LP position: calculate tick range around mark, estimate liquidity, open maker position. *Note: makers are currently subject to a 7-day lockup, so this example shouldn't run.* |
+| **market_maker** | `cargo run --example market_maker` | LP position: calculate tick range around the pool price, estimate liquidity, open a maker position, close it. |
 | **hft_bot** | `cargo run --example hft_bot` | Full trading loop: multi-endpoint transport, momentum strategy, position manager with SL/TP/trailing stop, latency stats. |
 | **taker_price_impact** | `cargo run --example taker_price_impact` | Local, exact taker quoting over a block-pinned pool snapshot: price impact, target-price sizing, hypothetical liquidity. |
-| **maker_equity** | `cargo run --example maker_equity` | Batched maker settle previews (`get_maker_equities`) plus a liquidation gated on the contract's own health check. |
+| **tape** | `cargo run --example tape` | Read-only: a market's event tape and who owned each position over time. |
+| **record** | `cargo run --example record` | Read-only: record a market's raw logs to a file and check the recording's end still stands. |
 
 ## API Overview
 
@@ -79,22 +86,49 @@ let client = PerpClient::new(chain.market(perp), signer);
 // 4. Warm caches (required before first transaction)
 client.sync_nonce().await?;
 client.chain().refresh_gas().await?;
-client.ensure_approval(U256::MAX).await?;
+// The allowance the next deposits need: an owner can upgrade a market and
+// spend whatever allowance stands, so not `U256::MAX`
+client.ensure_approval(U256::from(10_000_000)).await?;
 ```
 
 ### Trading
 
-```rust
-// Open a long with 10 USDC margin and 1 perp of exposure.
-let open = client.open_taker(&OpenTakerParams {
-    margin: 10.0,
-    perp_delta: 1.0,
-    amt1_limit: 0,
-}, Urgency::Normal).await?;
+The writes take the contract's own units: USDC and perp atoms, never a float.
 
-// Close it: the SDK reads the exact delta on-chain and reverses it
-let result = client.close_taker(open.pos_id, Urgency::Normal).await?;
+```rust
+use perpcity_sdk::MaxTotalFee;
+use perpcity_sdk::events::receipt::V1Settlement;
+
+// Open a long of 1 perp with 10 USDC margin, for this signer. The position
+// is recorded for the holder named here; it is not a token and cannot be
+// transferred. A buy's limit is the most USDC it may cost, and the fee
+// bound is sized for a swap of that volume.
+let limit = UsdcAtoms::new(60_000_000);
+let fee = MaxTotalFee::ForVolume(limit);
+let open = client.open_taker(client.address(), &ExactOpenTakerParams {
+    margin: UsdcAtoms::new(10_000_000),
+    perp_delta: PerpDelta::new(1_000_000),
+    amt1_limit: limit,
+}, fee, Urgency::Normal).await?;
+
+// Close it: the SDK reads the exact delta on-chain and reverses it.
+let closed = client.close_taker(open.pos_id, None, fee, Urgency::Normal).await?;
+
+// A payout is paid at once or escrowed in the market's withdrawal
+// controller. The result says which, with the haircut any bad debt took.
+for payout in &closed.payouts {
+    if let V1Settlement::Escrowed { controller, claim_id } = payout.settlement() {
+        // Anyone can release it once its challenge window has passed.
+        let state = client.market().state_at_head().await?;
+        let claim = state.claim(controller, claim_id).await?;
+        let window = state.withdrawal_controller_state(controller).await?.challenge_window;
+        // ... at or after claim.ready_at(window):
+        client.release_claim(controller, claim_id, Urgency::Normal).await?;
+    }
+}
 ```
+
+`PerpClient` also carries the maker writes (`open_maker`, `adjust_maker`, `close_maker`, `move_maker`), stuck-trade replacement (`replace_taker`, `replace_maker`), backstops, `touch`, `donate`, fee collection and liquidations (`liquidate_taker`, `liquidate_maker`). The reads at a block, on `StateAt`, include the contract's own valuation of a position (`preview_position`, which says `liquidatable` and `backstoppable`) and the market's authorities and proxy implementation (`authority`, `implementation`).
 
 Every write method takes an `Urgency` level that scales the EIP-1559 priority fee:
 
@@ -116,9 +150,9 @@ let price    = client.market().get_pool_price().await?;        // the pool's spo
 let funding  = client.market().get_funding_rate().await?;      // daily rate
 let oi       = client.market().get_open_interest().await?;      // long/short OI
 let cap      = client.market().get_capacity().await?;           // capacity + OI at one block
-let headroom = cap.headroom_atoms(Side::Short);        // short OI still openable, perp atoms
-let mark     = client.market().get_mark().await?;               // what the contract marks from; .fair_price_x96()
-let position = client.market().get_position(open.pos_id).await?; // raw on-chain Position
+let room     = cap.physical_headroom(Side::Short);              // OI a sell can still add, PerpAtoms
+let mark     = client.market().get_mark().await?;               // what the contract marks from; .fair_price()
+let position = client.market().get_position(open.pos_id).await?; // the position's stored row
 
 // Storage at one block: the handle is the block, so nothing read through
 // it can come from another. `state()` pins the lagged snapshot block;
@@ -134,66 +168,43 @@ let Balances { usdc, eth_wei } = client.chain().get_balances(address).await?; //
 let all = client.chain().get_balances_batch(&addresses).await?;
 ```
 
-### Maker Equity and Liquidations
+### Position Health and Liquidations
 
-`get_maker_equities` computes, off-chain and pinned to one block, exactly
-what the contract would settle for each open maker position if it were
-touched now — margin, accrued funding, utilization earnings, uncollected V4
-LP fees, and inventory PnL (validated against a real on-chain liquidation
-settle). Every input id gets exactly one outcome, in input order:
-`Computed(breakdown)`, `NotAMaker`, or `Failed(error)`.
-
-Four conventions to know:
-
-- **Exact atoms, `f64` at the edge.** Every figure is a units type: the
-  signed components (`margin()`, `funding_owed()`, `lp_fees()`,
-  `unrealized_pnl()`, `settled_margin()`, `equity()`, `accrued_income()`)
-  are `UsdcDelta`, and `position_value()` is `UsdcAtoms`. `.atoms()` is the
-  exact integer the contract settles in; `.usdc()` is the `f64` for a
-  display. Do accounting in atoms; print in USDC.
-- **Funding sign.** `funding_owed()` is what the position owes since its
-  last settle: positive means the position pays, and it is subtracted when
-  settling margin. The earnings components, utilization and LP fees, are
-  positive when the position receives.
-- **Health is per position.** The deployed contracts liquidate a maker when
-  equity over position value plus one atom, in millionths and floored,
-  falls under the ratio stored on that position (`PerpLogic.isHealthy`):
-  not a market-wide ratio, not relative to margin, and with no fee taken
-  first. `is_liquidatable()` is that test in the contract's integers, over
-  `position_value()` and `liquidation_margin_ratio()`; `margin_ratio()` is
-  the same ratio as an `f64` for a display. `liquidation_prices()` finds
-  the marks the test turns at as the price moves, and its `distance()` is
-  the nearer one as a fraction of the mark. Confirm with
-  `simulate_liquidate_maker` before sending, from the address that will
-  send: a liquidation can still revert after the test passes.
-- **Pinning is automatic.** Every read in a batch, including the mark that
-  prices `valPnl` (the contract's own fair price for the block, of the pool
-  price, beacon index and block-advanced EMAs), comes from one reorg-safe
-  block a few blocks behind the head. There is no mark to supply and no way
-  to mix state from different blocks; `get_maker_equities_at_mark(pos_ids,
-  mark)` takes a `Price` for what-if pricing over the same pinned state.
+Use `StateAt::preview_position` for a single position and `preview_positions`
+for a book. Both read the contract's settled margin, PnL, equity, fees and
+health flags at one block hash. A batch yields one result per input ID in
+input order.
 
 ```rust
-for outcome in client.market().get_maker_equities(&pos_ids).await? {
-    if let MakerEquityKind::Computed(b) = outcome.kind {
-        println!(
-            "pos {}: equity {:.6} (accrued {:+.6}), distance {:?}",
-            outcome.pos_id,
-            b.equity().usdc(),
-            b.accrued_income().usdc(),
-            b.liquidation_prices()?.distance(),
-        );
+let state = client.market().state().await?;
+let previews = state.preview_positions(&active_ids).await;
+for row in previews {
+    let preview = match row.row {
+        Ok(Some(preview)) => preview,
+        Ok(None) => continue,
+        Err(error) => {
+            eprintln!("position {} preview failed at {}: {error}", row.pos_id, state.block().number);
+            continue;
+        }
+    };
+    if preview.liquidatable || preview.backstoppable {
+        let role = if preview.isMaker { "maker" } else { "taker" };
+        println!("{role} {} liquidatable={} backstoppable={}",
+            row.pos_id, preview.liquidatable, preview.backstoppable);
     }
-}
-
-// Liquidations gate on the contract's own health check; typed reverts
-// distinguish "not yet" (NotLiquidatable) from "never" (NonMakerPosition).
-if client.simulate_liquidate_maker(pos_id, me).await.is_ok() {
-    client.liquidate_maker(pos_id, me, Urgency::Critical).await?;
 }
 ```
 
-See `examples/maker_equity.rs` for the full flow.
+Use `liquidatable` for liquidation candidates and `backstoppable` for backstop
+candidates. Use `isMaker` to select the maker or taker method. These flags
+describe eligibility at the preview block. A send preflights the exact action,
+since close depth, price impact and changes after the read can affect execution.
+Use `simulate_liquidate_maker` or `simulate_liquidate_taker` for a dry run of a
+specific liquidation.
+
+`history::MarketReplay` rebuilds stored market and position state from the
+tape. Position valuation at a historical block uses the pinned preview and
+an endpoint that serves state at that block.
 
 ### HFT Infrastructure
 
@@ -246,7 +257,7 @@ pos_manager.track(ManagedPosition {
 
 ```rust
 use perpcity_sdk::{price_to_tick, tick_to_price, align_tick_down};
-use perpcity_sdk::math::position::{entry_price, liquidation_price};
+use perpcity_sdk::math::position::liquidation_price;
 use perpcity_sdk::math::liquidity::estimate_liquidity;
 
 let tick = price_to_tick(50.0)?;
@@ -254,16 +265,22 @@ let price = tick_to_price(tick)?;
 
 // A maker's geometry: a range is valid by construction, a band is a range
 // holding liquidity — every function below takes them and trusts them
-use perpcity_sdk::{MakerBand, Side, TickRange, band_capacity, liquidity_for_capacity};
+use perpcity_sdk::{MakerBand, PerpAtoms, Side, TickRange, UsdcAtoms, band_capacity, liquidity_for_capacity};
 let range = TickRange::new(tick_lower, tick_upper)?;
-let liq = estimate_liquidity(&range, margin_scaled)?;
+let liq = estimate_liquidity(&range, UsdcAtoms::new(100_000_000))?;
 
-// Taker capacity a band adds at the pool price, and its inverse
-let cap = band_capacity(sqrt_price_x96, &MakerBand::new(range, liquidity))?;
-let liq = liquidity_for_capacity(sqrt_price_x96, &range, Side::Short, 1_000_000)?;
+// Taker capacity a band adds at the pool price (a `SqrtPrice`), keyed by the
+// side each leg backs (`long` is the part below the price), and its inverse
+let cap = band_capacity(sqrt_price, &MakerBand::new(range, liq))?;
+let liq = liquidity_for_capacity(sqrt_price, &range, Side::Short, PerpAtoms::new(1_000_000))?;
+
+// Where a taker turns liquidatable (f64): `Below(p)`, `Above(p)`, `Always` or
+// `Never`, from its stored legs, its settled margin from `previewPosition`,
+// and the taker liquidation ratio and fee
+let liq_mark = liquidation_price(perp_delta, usd_delta, settled_margin, liq_ratio, liq_fee);
 ```
 
-All math functions are pure, `O(1)`, and ported faithfully from PerpCity's Solidity contracts and Uniswap V4's `TickMath`.
+All math functions are pure. The tick, capacity and swap functions port PerpCity's Solidity contracts and Uniswap V4's `TickMath` in integers with their rounding; `math::position` is f64 for display.
 
 ## Environment Variables
 
@@ -288,7 +305,7 @@ let chain = ChainReader::arbitrum_sepolia(transport); // test USDC 0xBEF280Be…
 let client = PerpClient::new(chain.market(perp), signer);
 ```
 
-For Arbitrum One, `ChainReader::arbitrum(transport)` uses canonical Circle USDC (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) and chain id 42161. To change one address on Arbitrum One, such as the collateral token, override that field of the known deployments, as in `ChainReader::new(transport, ChainDeployments { usdc, ..ChainDeployments::ARBITRUM }, ARBITRUM_CHAIN_ID)`. Another chain needs its own full `ChainDeployments` (its USDC, `PoolManager`, guard hooks, factory and controller implementation), never Arbitrum One's: the guard hooks are how each market's build is read. A zero hook is always build `58b42b7`; a non-zero hook that none of them names is refused. A `v1.0.0` market reads its build now; its other reads arrive with later releases. Reads need no signer: `chain.market(perp)` on its own provides the supported market reads, and one chain reader serves any number of markets and clients.
+For Arbitrum One, `ChainReader::arbitrum(transport)` uses canonical Circle USDC (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) and chain id 42161. To change one address on Arbitrum One, such as the collateral token, override that field of the known deployments, as in `ChainReader::new(transport, ChainDeployments { usdc, ..ChainDeployments::ARBITRUM }, ARBITRUM_CHAIN_ID)`. Another chain needs its own full `ChainDeployments` (its USDC, `PoolManager`, guard hook, factory, Perp implementation and controller implementation), including the guard that registered its markets. Standalone address-only history scans on a custom chain use `History::new(provider).with_deployments(deployments)`. Reads need no signer: `chain.market(perp)` on its own provides the supported market reads, and one chain reader serves any number of markets and clients.
 
 ### Release Profile
 

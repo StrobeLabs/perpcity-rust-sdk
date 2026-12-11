@@ -20,7 +20,7 @@ use alloy::primitives::Address;
 use perpcity_sdk::history::Recording;
 use perpcity_sdk::{ChainReader, HftTransport, TransportConfig};
 
-/// The first block of the deployed-era factory: every live market's tape
+/// The first block of the deployed factory: every live market's tape
 /// starts at or after it.
 const FACTORY_GENESIS: u64 = 468_050_231;
 
