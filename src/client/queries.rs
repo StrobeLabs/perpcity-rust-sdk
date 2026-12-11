@@ -361,6 +361,7 @@ impl MarketReader {
                 pool_id: immutables.pool_id,
                 withdrawal_controller: None,
                 controller_starts: Default::default(),
+                last_controller_rotation: None,
                 controller_block: None,
             });
         if addresses.controller_block.is_none() {

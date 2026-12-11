@@ -44,6 +44,7 @@ fn addresses() -> TapeAddresses {
         pool_id: B256::ZERO,
         withdrawal_controller: Some(address("WITHDRAWAL_CONTROLLER")),
         controller_starts: Default::default(),
+        last_controller_rotation: None,
         controller_block: None,
     }
 }

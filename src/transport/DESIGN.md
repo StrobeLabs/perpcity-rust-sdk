@@ -8,6 +8,8 @@ is where a transport failure's meaning is decided.
 Identical log filters share the subscription on their WebSocket connection.
 A filter stays active until its last SDK listener is dropped, including
 when a market feed replaces its filter after a controller rotation.
+Each listener has its own Alloy receiver, so a market feed can detect
+when its subscriber has fallen behind.
 
 ## Purpose
 

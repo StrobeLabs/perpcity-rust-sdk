@@ -177,6 +177,11 @@ fn swap_fill() {
             case["id"]
         );
         assert!(quote.fully_filled);
+        if quote.perp_delta.is_negative() {
+            let floor = SqrtPrice::from_x96(num(&e["sqrt_price_after_x96"]));
+            let sell = pool.quote_to_price(floor, Default::default()).unwrap();
+            assert_eq!(sell.perp_delta, quote.perp_delta, "{}", case["id"]);
+        }
     }
 }
 

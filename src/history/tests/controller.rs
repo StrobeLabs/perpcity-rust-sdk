@@ -243,6 +243,7 @@ async fn a_polled_inventory_catches_up_each_block_once() {
         "the blocks since it was resolved"
     );
     assert_eq!(inventory.controller_starts[&next].block, 7);
+    assert_eq!(inventory.withdrawal_controller, Some(next));
     assert_eq!(inventory.controller_block, Some(20));
 
     let seen = node.requests().len();
@@ -277,4 +278,53 @@ async fn a_polled_inventory_catches_up_each_block_once() {
         .await
         .unwrap_err();
     assert_eq!(inventories[0], held);
+}
+
+#[tokio::test]
+async fn backfills_preserve_the_latest_controller_and_retired_claim_sources() {
+    let next = Address::repeat_byte(0x33);
+    let rotate = |block, index, controller| {
+        mined_event_log(
+            &v1::Perp::SetWithdrawalController { controller },
+            PERP,
+            block,
+            index,
+            Some(timestamp_of(block)),
+        )
+    };
+    let node = FakeNode::new(
+        vec![
+            rotate(7, 0, next),
+            rotate(8, 0, CONTROLLER),
+            rotate(8, 1, Address::ZERO),
+            rotate(9, 0, next),
+        ],
+        u64::MAX,
+    );
+    let history = History::new(node.provider());
+    for controller_block in [None, Some(6)] {
+        let mut inventory = TapeAddresses {
+            controller_block,
+            ..v1_addresses()
+        };
+        history
+            .market_tape(&mut inventory, 7, Some(8))
+            .await
+            .unwrap();
+        assert_eq!(inventory.withdrawal_controller, None);
+        assert!(inventory.emitters().any(|address| address == CONTROLLER));
+        assert!(inventory.emitters().any(|address| address == next));
+
+        history
+            .market_tape(&mut inventory, 7, Some(7))
+            .await
+            .unwrap();
+        assert_eq!(inventory.withdrawal_controller, None);
+        history
+            .market_tape(&mut inventory, 9, Some(9))
+            .await
+            .unwrap();
+        assert_eq!(inventory.withdrawal_controller, Some(next));
+        assert_eq!(inventory.controller_starts[&next].block, 7);
+    }
 }

@@ -32,6 +32,7 @@ mod read;
 mod view;
 
 use std::borrow::Borrow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::result::Result as StdResult;
@@ -74,6 +75,11 @@ pub struct ChainPoint {
 }
 
 impl ChainPoint {
+    const FIRST: Self = Self {
+        block: 0,
+        log_index: 0,
+    };
+
     pub(crate) fn from_log(log: &Log) -> StdResult<Self, ValidationError> {
         log.block_number
             .zip(log.log_index)
@@ -235,6 +241,9 @@ pub struct TapeAddresses {
     /// A controller remains a source for outstanding claims after rotation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub controller_starts: BTreeMap<Address, ChainPoint>,
+    /// Chain point of the latest rotation applied to `withdrawal_controller`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_controller_rotation: Option<ChainPoint>,
     /// Last block through which beacon and controller configuration has been resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_block: Option<u64>,
@@ -290,13 +299,7 @@ impl TapeAddresses {
             let known =
                 self.beacon == beacon || self.beacon_history.0.values().any(|b| *b == beacon);
             if self.beacon_history.is_empty() {
-                self.set_initial_beacon(
-                    ChainPoint {
-                        block: 0,
-                        log_index: 0,
-                    },
-                    self.beacon,
-                );
+                self.set_initial_beacon(ChainPoint::FIRST, self.beacon);
             }
             self.beacon_history.0.insert(point, beacon);
             self.beacon = *self
@@ -311,15 +314,36 @@ impl TapeAddresses {
             return Ok(None);
         }
         let controller = decode_raw::<Perp::SetWithdrawalController>(log)?.controller;
-        if controller.is_zero()
-            || self.controller_starts.contains_key(&controller)
-            || self.withdrawal_controller == Some(controller)
+        let point = ChainPoint::from_log(log)?;
+        // A caller-supplied controller without a start covers the whole tape.
+        if let Some(active) = self.withdrawal_controller {
+            self.controller_starts
+                .entry(active)
+                .or_insert(ChainPoint::FIRST);
+        }
+        if self
+            .controller_block
+            .is_none_or(|block| point.block > block)
+            && self
+                .last_controller_rotation
+                .is_none_or(|last| point > last)
         {
+            self.last_controller_rotation = Some(point);
+            self.withdrawal_controller = (!controller.is_zero()).then_some(controller);
+        }
+        if controller.is_zero() {
             return Ok(None);
         }
-        self.controller_starts
-            .insert(controller, ChainPoint::from_log(log)?);
-        Ok(Some(controller))
+        match self.controller_starts.entry(controller) {
+            Entry::Vacant(entry) => {
+                entry.insert(point);
+                Ok(Some(controller))
+            }
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() = point.min(*entry.get());
+                Ok(None)
+            }
+        }
     }
 
     /// Whether `log` is one this market's tape reads: from its perp, its

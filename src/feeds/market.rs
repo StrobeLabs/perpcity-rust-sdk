@@ -33,9 +33,9 @@ use std::collections::{HashSet, VecDeque};
 
 use alloy::primitives::{Address, B256};
 use alloy::providers::{Provider, RootProvider};
-use alloy::pubsub::SubscriptionStream;
+use alloy::pubsub::Subscription;
 use alloy::rpc::types::{Filter, Log};
-use futures_util::StreamExt;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::errors::{ContractError, Result, ValidationError};
 use crate::events::MarketEvent;
@@ -51,7 +51,7 @@ use crate::transport::ws::{LogFilters, LogLease, WsManager};
 pub struct MarketFeed {
     provider: RootProvider,
     filters: LogFilters,
-    stream: Option<(LogLease, SubscriptionStream<Log>)>,
+    subscription: Option<(LogLease, Subscription<Log>)>,
     // A replacement subscription starts before its backfill ends. Only those
     // overlapping log identities are suppressed, so forked blocks remain visible.
     overlap: HashSet<(B256, u64)>,
@@ -80,11 +80,11 @@ impl MarketFeed {
         filters: LogFilters,
         addresses: TapeAddresses,
     ) -> Result<Self> {
-        let stream = filters.listen(&provider, feed_filter(&addresses)).await?;
+        let subscription = filters.listen(&provider, feed_filter(&addresses)).await?;
         let mut feed = Self {
             provider,
             filters,
-            stream: Some(stream),
+            subscription: Some(subscription),
             addresses,
             overlap: HashSet::new(),
             replay: VecDeque::new(),
@@ -119,7 +119,7 @@ impl MarketFeed {
         let mut addresses = self.addresses.clone();
         loop {
             let filter = feed_filter(&addresses);
-            let stream = self.filters.listen(&self.provider, filter.clone()).await?;
+            let subscription = self.filters.listen(&self.provider, filter.clone()).await?;
             let head = self.provider.get_block_number().await?;
             if head < from {
                 return Err(ContractError::BlockUnavailable { number: from }.into());
@@ -132,7 +132,7 @@ impl MarketFeed {
                         && log.block_hash == Some(hash)
                 })
             {
-                self.stream = None;
+                self.subscription = None;
                 return Err(ContractError::MarketFeedInvalidated { block: from, hash }.into());
             }
             let mut expanded = false;
@@ -156,7 +156,7 @@ impl MarketFeed {
                 })
                 .collect();
             self.addresses = addresses;
-            self.stream = Some(stream);
+            self.subscription = Some(subscription);
             self.refresh = None;
             return Ok(());
         }
@@ -177,8 +177,9 @@ impl MarketFeed {
     /// next `next` reads the following log. A subscription or backfill error
     /// during rotation is returned to the caller. The next read retries that handoff.
     /// A removed event or a rotation missing from backfill closes the feed
-    /// with [`ContractError::MarketFeedInvalidated`]. Rescan from the last
-    /// canonical checkpoint before resubscribing.
+    /// with [`ContractError::MarketFeedInvalidated`]. A subscription overflow
+    /// closes it with [`ContractError::MarketFeedLagged`] and the number of skipped
+    /// notifications. Resume from the last canonical checkpoint in either case.
     pub async fn next(&mut self) -> Option<Result<MarketEvent>> {
         Some(self.next_decoded().await?.map(|(_, event)| event))
     }
@@ -237,7 +238,7 @@ impl MarketFeed {
     /// the logs that are not ours.
     async fn next_decoded(&mut self) -> Option<Result<(Log, MarketEvent)>> {
         loop {
-            self.stream.as_ref()?;
+            self.subscription.as_ref()?;
             if let Some((from, anchor)) = self.refresh
                 && let Err(error) = self.refresh(from, anchor).await
             {
@@ -246,7 +247,14 @@ impl MarketFeed {
             let log = match self.replay.pop_front() {
                 Some(log) => log,
                 None => {
-                    let log = self.stream.as_mut()?.1.next().await?;
+                    let log = match self.subscription.as_mut()?.1.recv().await {
+                        Ok(log) => log,
+                        Err(RecvError::Lagged(skipped)) => {
+                            self.subscription = None;
+                            return Some(Err(ContractError::MarketFeedLagged { skipped }.into()));
+                        }
+                        Err(RecvError::Closed) => return None,
+                    };
                     if log
                         .block_number
                         .is_some_and(|number| number > self.replay_through)
@@ -270,7 +278,7 @@ impl MarketFeed {
                 Err(error) => return Some(Err(error.into())),
             };
             if log.removed {
-                self.stream = None;
+                self.subscription = None;
                 let error = match log.block_number.zip(log.block_hash) {
                     Some((block, hash)) => {
                         ContractError::MarketFeedInvalidated { block, hash }.into()
@@ -287,7 +295,7 @@ impl MarketFeed {
                     let Some((number, anchor)) =
                         log.block_number.zip(log.log_index.zip(log.block_hash))
                     else {
-                        self.stream = None;
+                        self.subscription = None;
                         return Some(Err(ValidationError::DecodeFailed {
                             context: "live rotation has no mined position".into(),
                         }
@@ -419,13 +427,13 @@ mod tests {
             let (first_lease, mut first) = first.unwrap();
             let (second_lease, mut second) = second.unwrap();
             assert_eq!(
-                first.next().await.unwrap().log_index,
+                first.recv().await.unwrap().log_index,
                 Some(0),
                 "the first listener keeps the buffered log"
             );
             drop((first, first_lease));
             advance.send(()).unwrap();
-            while second.next().await.unwrap().log_index != Some(1) {}
+            while second.recv().await.unwrap().log_index != Some(1) {}
             drop((second, second_lease));
             server.await.unwrap();
         };
@@ -447,6 +455,7 @@ mod tests {
             pool_id: B256::ZERO,
             withdrawal_controller: Some(old),
             controller_starts: Default::default(),
+            last_controller_rotation: None,
             controller_block: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -531,20 +540,74 @@ mod tests {
         verify_beacon_handoff(false).await;
     }
 
-    async fn verify_beacon_handoff(rotation_in_backfill: bool) {
-        let perp = Address::repeat_byte(1);
-        let old = Address::repeat_byte(2);
-        let new = Address::repeat_byte(3);
-        let market = TapeAddresses {
+    fn beacon_market(perp: Address, beacon: Address) -> TapeAddresses {
+        TapeAddresses {
             perp,
-            beacon: old,
+            beacon,
             beacon_history: Default::default(),
             pool_manager: Address::repeat_byte(4),
             pool_id: B256::ZERO,
             withdrawal_controller: None,
             controller_starts: Default::default(),
+            last_controller_rotation: None,
             controller_block: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_overflow_reports_the_gap_before_returning_a_later_event() {
+        let perp = Address::repeat_byte(1);
+        let beacon = Address::repeat_byte(2);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ClientBuilder::default().pubsub(Node(tx)).await.unwrap();
+        let provider = RootProvider::new(client);
+        let mut socket = rx.recv().await.unwrap();
+        let (feed, _) = tokio::join!(
+            MarketFeed::with_provider(
+                provider.clone(),
+                LogFilters::default(),
+                beacon_market(perp, beacon)
+            ),
+            reply(&mut socket, "eth_subscribe", json!("0x1")),
+        );
+        let mut feed = feed.unwrap();
+        let rotation = Perp::SetBeacon {
+            beacon: Address::repeat_byte(3),
         };
+        notify(
+            &socket,
+            "0x1",
+            &mined_event_log(&rotation, perp, 10, 0, Some(100)),
+        );
+        let print = IBeacon::IndexUpdated { index: Q96 };
+        for index in 1..=16 {
+            notify(
+                &socket,
+                "0x1",
+                &mined_event_log(&print, beacon, 10, index, Some(100)),
+            );
+        }
+        // The RPC response follows all 17 notifications on the same connection.
+        let (head, _) = tokio::join!(
+            provider.get_block_number(),
+            reply(&mut socket, "eth_blockNumber", json!("0xa"))
+        );
+        head.unwrap();
+
+        let error = feed.next_stamped(&provider).await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            PerpCityError::Contract(ContractError::MarketFeedLagged { skipped: 1 })
+        ));
+        assert!(!error.is_transient());
+        assert!(feed.next().await.is_none());
+    }
+
+    async fn verify_beacon_handoff(rotation_in_backfill: bool) {
+        let perp = Address::repeat_byte(1);
+        let old = Address::repeat_byte(2);
+        let new = Address::repeat_byte(3);
+        let market = beacon_market(perp, old);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = ClientBuilder::default().pubsub(Node(tx)).await.unwrap();
         let provider = RootProvider::new(client);

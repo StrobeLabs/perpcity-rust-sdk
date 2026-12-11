@@ -230,7 +230,8 @@ struct Simulation {
     liquidity_after: LUnits,
     crossed: Vec<i32>,
     fully_filled: bool,
-    hit_limit: bool,
+    /// Reached the price limit on a step that consumed perp atoms.
+    filled_at_limit: bool,
 }
 
 /// [`PoolSnapshot::ends_on_tick`]'s tolerance, as a right shift of the
@@ -257,7 +258,7 @@ impl PoolSnapshot {
         let sim = self.simulate(perp_delta.atoms(), limit)?;
         let reason = if sim.fully_filled {
             QuoteLimit::Filled
-        } else if sim.hit_limit {
+        } else if sim.sqrt_after == limit {
             QuoteLimit::TerminalPrice
         } else {
             QuoteLimit::InsufficientLiquidity
@@ -339,8 +340,19 @@ impl PoolSnapshot {
             return Ok(quote);
         }
 
-        let probe = if buy { i128::MAX } else { -i128::MAX };
-        let capacity = self.simulate(probe, limit)?.perp_delta;
+        // The first disallowed sell price is one sqrtPriceX96 increment below the floor.
+        let probe_limit = if !buy && limit > protocol_limit {
+            limit - U256::ONE
+        } else {
+            limit
+        };
+        let probe = self.simulate(if buy { i128::MAX } else { -i128::MAX }, probe_limit)?;
+        // Omit the last input atom only if it crossed the floor. An empty range crosses for free.
+        let capacity = if probe_limit < limit && probe.filled_at_limit {
+            probe.perp_delta + 1
+        } else {
+            probe.perp_delta
+        };
         let capped = constraints.max_perp.map_or(capacity, |max| {
             let max = max.atoms().min(i128::MAX as u128) as i128;
             if buy {
@@ -413,6 +425,7 @@ impl PoolSnapshot {
         let mut tick = self.tick;
         let mut liquidity = self.liquidity;
         let mut crossed = Vec::new();
+        let mut last_step_filled = false;
 
         while !remaining.is_zero() && sqrt != sqrt_limit {
             let next = if zero_for_one {
@@ -483,6 +496,7 @@ impl PoolSnapshot {
                     }
                 }
             };
+            last_step_filled = !used.is_zero();
             remaining -= used;
             calculated += other;
             let start = sqrt;
@@ -527,7 +541,7 @@ impl PoolSnapshot {
             liquidity_after: liquidity,
             crossed,
             fully_filled: remaining.is_zero(),
-            hit_limit: sqrt == sqrt_limit,
+            filled_at_limit: sqrt == sqrt_limit && last_step_filled,
         })
     }
 }
@@ -963,5 +977,77 @@ mod tests {
         assert!(quote.sqrt_price_after <= market.impact_sqrt_max);
         assert!(quote.price_impact_allowed);
         assert_eq!(quote.limit, QuoteLimit::PriceImpact);
+    }
+
+    #[test]
+    fn a_sell_at_the_impact_floor_returns_the_largest_executable_size() {
+        let mut market = PoolSnapshot::default()
+            .with_liquidity_delta(-300, 300, LDelta::new(1_000_000_000))
+            .unwrap();
+        market.impact_sqrt_min = get_sqrt_ratio_at_tick(-10).unwrap();
+        let quote = market
+            .quote_to_price(
+                get_sqrt_ratio_at_tick(-100).unwrap(),
+                QuoteConstraints::default(),
+            )
+            .unwrap();
+        assert_eq!(quote.perp_delta, perp(-500_100));
+        assert!(quote.fully_filled && quote.price_impact_allowed);
+        assert_eq!(quote.limit, QuoteLimit::PriceImpact);
+        let executable = market.quote_perp(quote.perp_delta).unwrap();
+        assert_eq!(quote.sqrt_price_after, executable.sqrt_price_after);
+        assert_eq!(quote.usd_delta, executable.usd_delta);
+        assert!(
+            !market
+                .quote_perp(perp(-500_101))
+                .unwrap()
+                .price_impact_allowed
+        );
+    }
+
+    #[test]
+    fn a_sell_keeps_every_atom_that_rounds_to_the_target_price() {
+        let market = PoolSnapshot::default()
+            .with_liquidity_delta(-300, 300, LDelta::new(1_i128 << 98))
+            .unwrap();
+        let target = SqrtPrice::from_x96(Q96 - U256::ONE);
+        let quote = market
+            .quote_to_price(target, QuoteConstraints::default())
+            .unwrap();
+        assert_eq!(quote.perp_delta, perp(-8));
+        assert_eq!(quote.sqrt_price_after, target);
+        assert_eq!(quote.limit, QuoteLimit::TargetPrice);
+        assert!(market.quote_perp(perp(-9)).unwrap().sqrt_price_after < target);
+
+        let capped = market
+            .quote_to_price(
+                target,
+                QuoteConstraints {
+                    max_perp: Some(PerpAtoms::new(6)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(capped.perp_delta, perp(-6));
+        assert_eq!(capped.limit, QuoteLimit::MaxPerp);
+    }
+
+    #[test]
+    fn a_sell_keeps_the_last_fill_before_an_empty_range() {
+        let market = pool()
+            .with_liquidity_delta(-900, -600, LDelta::new(1_000_000_000))
+            .unwrap();
+        let floor = get_sqrt_ratio_at_tick(-450).unwrap();
+        let quote = market
+            .quote_to_price(floor, QuoteConstraints::default())
+            .unwrap();
+        assert_eq!(
+            quote.sqrt_price_after,
+            get_sqrt_ratio_at_tick(-300).unwrap()
+        );
+        let more = market
+            .quote_perp(perp(quote.perp_delta.atoms() - 1))
+            .unwrap();
+        assert!(more.fully_filled && more.sqrt_price_after < floor);
     }
 }

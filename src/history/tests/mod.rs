@@ -142,6 +142,7 @@ fn addresses() -> TapeAddresses {
         pool_id: POOL_ID,
         withdrawal_controller: None,
         controller_starts: Default::default(),
+        last_controller_rotation: None,
         controller_block: None,
     }
 }

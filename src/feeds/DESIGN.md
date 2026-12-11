@@ -42,8 +42,9 @@ hashes and log indexes already delivered by the backfill. A failed RPC
 backfill is retried on the next read.
 
 A removed market log or a backfill missing the delivered rotation closes
-the feed with `MarketFeedInvalidated`. The caller verifies its checkpoint
-and rebuilds from canonical history before resubscribing.
+the feed with `MarketFeedInvalidated`. A subscription buffer overflow closes
+it with `MarketFeedLagged`, which counts the skipped notifications.
+The caller resumes from its last canonical checkpoint with a fresh subscription.
 
 **A published snapshot is atomic or nothing.** The taker feed refreshes
 by several reads and publishes only when every read succeeded against
@@ -91,7 +92,7 @@ leaving re-subscription to its callers.
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`MarketFeed`](market.rs#L51) | one market's events as they happen: logs of the perp, the beacon active at each log and its current and retired withdrawal controllers, decoded by emitter into the [`MarketEvent`](../events/DESIGN.md) the tape yields; one of the market's own that will not decode is an error, never skipped. `next_stamped` builds the [`TapeEvent`](../history/tape/DESIGN.md) a scan would have. The PoolManager's logs are not on the feed; a debt below | [`MarketFeed::subscribe`](market.rs#L74) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer's live cache folds each event with the fold the tape takes; one that needs the pool's liquidity follows the lagged tail through `History`. |
+| [`MarketFeed`](market.rs#L51) | Decodes events from the perp, the active beacon and all known withdrawal controllers into the tape's [`MarketEvent`](../events/DESIGN.md). A decode error identifies an unreadable event. A subscription overflow reports the gap and ends the feed. `next_stamped` builds a [`TapeEvent`](../history/tape/DESIGN.md). | [`MarketFeed::subscribe`](market.rs#L74) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer's live cache folds each event with the fold the tape takes; one that needs the pool's liquidity follows the lagged tail through `History`. |
 | [`BlockHeaderFeed`](block.rs#L38) | headers as they land: one header per block, in order | [`BlockHeaderFeed::subscribe`](block.rs#L44) over a [`WsManager`](../transport/DESIGN.md) | nothing in the crate. The strategy layer, when it can afford the subscription, pushes each header's base fee into the chain reader. |
 | [`LiveTakerMarket`](taker.rs#L18), [`LiveTakerMarketPublisher`](taker.rs#L90) | a shared pool snapshot: published only when every read succeeded at one block hash; consumers see the latest and its currency | [`LiveTakerMarket::subscribe`](taker.rs#L37) from a [`MarketReader`](../client/DESIGN.md), which refreshes on each header; [`LiveTakerMarket::from_snapshot`](taker.rs#L27) from a [`PoolSnapshot`](../math/DESIGN.md) a caller reads itself | nothing in the crate. The strategy layer's taker quotes against `latest` in memory and checks `is_current` before acting, which is the feed shape for a value that is read rather than emitted. |
 

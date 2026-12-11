@@ -203,8 +203,8 @@ that carries it, the invariant it holds, and the node that owns it.
 | The pool at a block | [`PoolSnapshot`](src/math/swap.rs#L71) | price, liquidity and a tick map that reconciles with it | [`math::swap`](src/math/swap.rs#L1) |
 | A block | [`BlockContext`](src/math/mod.rs#L48) | number, hash, timestamp of one header | [`math`](src/math/DESIGN.md) |
 | An event | [`MarketEvent`](src/events.rs#L117) | the market's vocabulary, human units, either tense | [`events`](src/events/DESIGN.md) |
-| An event in chain order | [`TapeEvent`](src/history/tape/mod.rs#L124), [`ChainPoint`](src/history/tape/mod.rs#L69) | block and log index | [history/tape](src/history/tape/DESIGN.md) |
-| A market's record | [`Tape`](src/history/tape/mod.rs#L421), [`TapeSlice`](src/history/tape/mod.rs#L556) | rows in strict chain order, checked once; a run of it is a tape by type | [history/tape](src/history/tape/DESIGN.md) |
+| An event in chain order | [`TapeEvent`](src/history/tape/mod.rs#L130), [`ChainPoint`](src/history/tape/mod.rs#L70) | block and log index | [history/tape](src/history/tape/DESIGN.md) |
+| A market's record | [`Tape`](src/history/tape/mod.rs#L454), [`TapeSlice`](src/history/tape/mod.rs#L589) | rows in strict chain order, checked once; a run of it is a tape by type | [history/tape](src/history/tape/DESIGN.md) |
 | Custody over time | [`OwnershipLog`](src/history/tape/custody.rs#L103) | a fold of the owner updates; owner at a chain point | [history/tape](src/history/tape/DESIGN.md) |
 | A market rebuilt from its record | [`MarketReplay`](src/history/replay/mod.rs#L44) | what the events determine; the caller reconciles its stored rows and position checkpoints with pinned reads at the same block | [history/replay](src/history/replay/DESIGN.md) |
 | A `v1.0.0` event | [`V1Event`](src/events/v1.rs#L123) | every event of the market's and its controller's ABIs | [events/v1](src/events/v1/DESIGN.md) |

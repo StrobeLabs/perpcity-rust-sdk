@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `History::markets_tape` takes `&mut [TapeAddresses]`. A successful scan
   follows the rotations it read and moves `controller_block` to its last
   block, so a poller passing the same inventory no longer rescans every
-  rotation since `tape_addresses`.
+  rotation since `tape_addresses`. The active withdrawal controller follows
+  the latest rotation, including deactivation, across overlapping scans.
+  Set `last_controller_rotation` to `None` in manually seeded inventories.
 - **Breaking: `ChainDeployments::v1_perp_factory_block`**, the block that
   created the factory (`ARBITRUM_V1_PERP_FACTORY_BLOCK`,
   `ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK`; zero when loading older
@@ -45,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   close the feed when a log is removed or a backfill omits the rotation that
   triggered it. The error carries the last observed identity of the affected
   block. Recover from canonical history before subscribing again.
+- When a market-feed subscriber falls behind, its next live read returns
+  `ContractError::MarketFeedLagged { skipped }` and closes the feed.
+- `PoolSnapshot::quote_to_price` sizes sells to the largest whole-atom
+  fill at or above the target and any enabled price-impact floor.
 - `maker_limits` computes exact integer perp and USDC limits for maker
   deposits or removals with a caller-supplied slippage cushion.
 

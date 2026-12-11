@@ -361,6 +361,7 @@ fn two_markets(beacon_b: Address) -> [TapeAddresses; 2] {
             pool_id: POOL_ID,
             withdrawal_controller: None,
             controller_starts: Default::default(),
+            last_controller_rotation: None,
             controller_block: None,
         },
         TapeAddresses {
@@ -371,6 +372,7 @@ fn two_markets(beacon_b: Address) -> [TapeAddresses; 2] {
             pool_id: POOL_B,
             withdrawal_controller: None,
             controller_starts: Default::default(),
+            last_controller_rotation: None,
             controller_block: None,
         },
     ]

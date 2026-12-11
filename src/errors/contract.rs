@@ -112,6 +112,13 @@ pub enum ContractError {
         hash: B256,
     },
 
+    /// The subscription buffer overflowed. Non-transient for this feed. Resume from a checkpoint.
+    #[error("market feed skipped {skipped} subscription notifications")]
+    MarketFeedLagged {
+        /// Raw notifications lost before the next read.
+        skipped: u64,
+    },
+
     /// A numbered block header the read needed to pin to was not available from the
     /// RPC endpoint (e.g. a lagging load-balanced replica). Transient: the
     /// replica catches up.

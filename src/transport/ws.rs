@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use alloy::primitives::B256;
 use alloy::providers::{Provider, RootProvider};
-use alloy::pubsub::SubscriptionStream;
+use alloy::pubsub::Subscription;
 use alloy::rpc::types::{Filter, Header, Log};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_stream::StreamExt;
@@ -89,7 +89,7 @@ impl LogFilters {
         &self,
         provider: &RootProvider,
         filter: Filter,
-    ) -> crate::Result<(LogLease, SubscriptionStream<Log>)> {
+    ) -> crate::Result<(LogLease, Subscription<Log>)> {
         let establish = {
             let mut active = self.0.lock().unwrap();
             let entry = active.entry(filter.clone()).or_default();
@@ -122,7 +122,7 @@ impl LogFilters {
             .get_mut(&lease.filter)
             .expect("held subscription")
             .id = Some(*subscription.local_id());
-        Ok((lease, subscription.into_stream()))
+        Ok((lease, subscription))
     }
 }
 
@@ -235,9 +235,10 @@ impl WsManager {
     /// Returns a channel receiver that yields log entries.
     pub async fn subscribe_logs(&self, filter: Filter) -> crate::Result<mpsc::Receiver<Log>> {
         let (tx, rx) = mpsc::channel(256);
-        let (lease, mut stream) = self.filters.listen(&self.provider, filter).await?;
+        let (lease, subscription) = self.filters.listen(&self.provider, filter).await?;
         tokio::spawn(async move {
             let _lease = lease;
+            let mut stream = subscription.into_stream();
             loop {
                 tokio::select! {
                     _ = tx.closed() => break,
