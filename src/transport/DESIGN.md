@@ -13,18 +13,11 @@ when its subscriber has fallen behind.
 
 ## Purpose
 
-This module turns several RPC endpoints of varying health into one
-provider the rest of the crate can treat as reliable. It sends reads and
-signed raw transactions only, refuses every other request before it
-leaves, retries what is safe to retry,
-routes around endpoints that are failing, hedges reads that are worth
-racing, and reconnects the WebSocket the feeds live on. It is the layer
-where "the node did not answer" is turned into a decision rather than a
-panic.
-
-It is not where failures are named for the caller. The transport decides
-what to do with a request; `errors` decides what a failure means to a
-strategy.
+The transport combines RPC endpoints into one provider. It accepts allowlisted
+reads and single signed raw transactions, rejecting other requests before
+routing. It retries when safe, routes around failing endpoints, hedges reads
+when enabled, and reconnects the WebSocket used by feeds. The `errors`
+module classifies failures for callers.
 
 ## What matters
 
@@ -55,10 +48,9 @@ circuit breaker (closed, open, half-open with a probe), a latency EMA
 and a decaying error rate. Selection reads atomic mirrors of that state
 so that the steady state, all endpoints healthy, takes no lock.
 
-**Hedging trades rate limit for latency, and says so.** A hedged read
-fans out to several endpoints and takes the first answer, cancelling the
-rest. It is faster and costs more requests. It is a strategy the caller
-chooses, not a default.
+**Hedging is opt-in.** To reduce latency, a caller can send the same read
+to several endpoints. Each request counts against the rate limit. The
+transport takes the first answer and cancels the rest.
 
 **Costs are the provider's units.** Compute units, monthly allotments,
 per-subscription billing. A design that is correct but burns the
