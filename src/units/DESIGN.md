@@ -74,7 +74,7 @@ the JSON would have made this a migration instead of a rename.
 
 ## The mental model
 
-Sixteen numbers in four families, and one rule that names them all —
+Seventeen numbers in four families, and one rule that names them all —
 and three types that are not quantities: the key, the pair, and the one
 trait, below.
 
@@ -87,11 +87,11 @@ trait, below.
       name it after the unit                       name it after the quantity
                  │                                           │
       UsdcAtoms / UsdcDelta                         Price / SqrtPrice
-      PerpAtoms / PerpDelta                         Funding, Earnings, FeeGrowth
+      PerpAtoms / PerpDelta                         Funding, Earnings, FeeGrowth, ...
       LUnits    / LDelta                            FundingRate, UtilizationRate, Ratio
                                                     Share
                  │                                           │
-      accessor: .atoms(), .units()                  accessor: .x96(), .x128(), .e6()
+      accessor: .atoms(), .units()                  accessor: .x96(), .x128(), .x192(), .e6()
 
    the crossings, one per pair that looks alike as a primitive, each with
    its inverse
@@ -99,7 +99,6 @@ trait, below.
       PerpAtoms ──× Price──► UsdcAtoms           SqrtPrice ──squared──► Price
       UsdcAtoms ──÷ Price──► PerpAtoms           Price ──root──► SqrtPrice
       UsdcAtoms ──÷ PerpAtoms──► Price
-      Funding ──÷ SqrtPrice──► FundingPerSqrtPrice
 
    and the scalars, on the right of every `*`
 
@@ -107,9 +106,9 @@ trait, below.
       strategy's own — all through the one trait, Factor
 ```
 
-All sixteen have landed: both asset pairs, the price pair, the four
+All seventeen have landed: both asset pairs, the price pair, the five
 accumulators, the pool's own unit, the two rates, the stored ratio and the
-caller's share. The diagram is the rule a seventeenth would be named by
+caller's share. The diagram is the rule an eighteenth would be named by
 rather than a plan for anything outstanding.
 
 **The one trait is the one open verb.** Everything a quantity does is an
@@ -155,16 +154,14 @@ and `partition` turns any weights into shares that sum to exactly one, so
 the `(x as f64 * frac) as u128` that every strategy wrote for itself, each
 rounding its own way, has one home.
 
-**An accumulator is read as a difference, never as a level.** The four of
-them are levels the contract only adds to, and what a position owes or has
+**An accumulator is read as a difference, never as a level.** They are
+levels the contract only adds to, and what a position owes or has
 earned is the growth since its own checkpoint. The rule for taking that
 difference is not shared: funding and the earnings are ordered, so a
 checkpoint ahead of the market's level is two reads that disagree and must
 fail, while Uniswap's fee growth is modular, wraps by design, and is still
-correct across the wrap. That is why `since` returns a `Result` on three
-of them and a plain value on the fourth. Before this the three rules were
-three different helpers a call site reached for, and the modular one was a
-comment above a `wrapping_sub`.
+correct across the wrap. That is why `since` returns a `Result` on funding
+and the earnings and a plain value on the fee growth.
 
 Three things about the shape. The constructor names the unit it takes
 (`UsdcAtoms::new(atoms)`), so a bare integer cannot enter without saying
@@ -204,7 +201,7 @@ let entry = fill.usd_delta.per(fill.perp_delta)?;
 let room = capacity.on(side).saturating_sub(oi.on(side)).value_at(mark)?;
 
 // What a day of funding costs this position.
-let cost = funding.over(Duration::from_secs(86_400), notional);
+let cost = funding.over(Duration::from_secs(86_400), position.perp)?;
 ```
 
 Four rules make it hold together. **Judgements are floats; chain
@@ -219,33 +216,32 @@ can fail**: `value_at`, `perp_at` and `per` are the only places two units
 combine, and they keep `?` because an absurd price really can overflow.
 **Dimensionless readings come back as `f64`**: a basis, a utilization, a
 fill ratio are what the strategy reasons over, so they come out as what it
-reasons in.
+reasons in; a ratio of prices is exact to 1e-18 until it becomes one.
 
 ## The type system
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`UsdcAtoms`](amount.rs#L26) | USDC the chain holds, in atoms: unsigned, as a balance cannot go below zero; `+` and `sum` are infallible under the supply bound, subtraction is `checked_sub`; multiplies by a [`Factor`](factor.rs#L46). Prints and parses as the exact decimal; from a human `f64` it rounds to the atom | `*` by a factor and `split_weighted`; [`PerpAtoms::value_at`](amount.rs#L235); [`margin_for_liquidity`](../math/DESIGN.md); [`amounts_for_liquidity`](../math/DESIGN.md) and [`band_amounts`](../math/DESIGN.md); [`TakerQuote::amt1_limit`](../math/DESIGN.md); [`TakerFeeRates::max_total_fee`](../math/DESIGN.md), a trade's fee bound; [`MakerEquityBreakdown::position_value`](../math/DESIGN.md); [`UtilizationRate::over`](rates.rs#L191); [`StateAt::collateral`](../client/DESIGN.md), a market's USDC at a block | [`estimate_liquidity`](../math/DESIGN.md) and [`liquidity_for_target_ratio`](../math/DESIGN.md); [`MakerState`](../math/DESIGN.md); [`UsdcAtoms::share_of`](amount.rs#L26), [`UsdcAtoms::perp_at`](amount.rs#L146) and [`UsdcAtoms::per`](amount.rs#L170). The strategy layer, wherever a dollar figure must be exact. |
-| [`UsdcDelta`](amount.rs#L46) | the same atoms, signed; any sum stays inside `i128` under the supply bound. Which way positive points is the **field's**, never the type's, so read the field before adding. `*` by a [`Factor`](factor.rs#L46) and `split` keep the sign. Prints and parses as the exact signed decimal; from a human `f64` it rounds to the atom | `*` and `split_weighted`; every component of [`MakerEquityBreakdown`](../math/DESIGN.md); [`PerpDelta::value_at`](amount.rs#L258); [`FundingRate::over`](rates.rs#L150) | [`TakerQuote`](../math/DESIGN.md); [`MakerState`](../math/DESIGN.md); [`UsdcDelta::perp_at`](amount.rs#L198); [`UsdcDelta::per`](amount.rs#L214). The strategy layer's pnl folds, which never sum a float. |
-| [`PerpAtoms`](amount.rs#L36) | the market's own token in atoms, never interchangeable with [`UsdcAtoms`](amount.rs#L26); the same operators and checked subtraction as USDC. Prints and parses as the exact decimal; from a human `f64` it rounds to the atom | `*` and `split_weighted`; the capacity and open-interest reads, keyed by side; [`MarketCapacity::headroom`](../math/DESIGN.md); [`amounts_for_liquidity`](../math/DESIGN.md), as a band's perp leg; [`PerpDelta::magnitude`](amount.rs#L59) | [`liquidity_for_capacity`](../math/DESIGN.md); [`AccrualInputs`](../math/DESIGN.md) and [`MakerState`](../math/DESIGN.md); [`PerpAtoms::share_of`](amount.rs#L36); [`UsdcAtoms::per`](amount.rs#L170), the token leg a price is implied over. |
-| [`PerpDelta`](amount.rs#L59) | a signed exposure, positive long, as a position's `delta` stores it; `side` reads its [`Side`](side.rs#L20). Multiplies by a [`Factor`](factor.rs#L46) and splits as [`UsdcDelta`](amount.rs#L46) does, keeping the side. Prints and parses exactly; from a human `f64` it rounds to the nearest atom | `*` by a share or a factor, and `split_weighted`; nothing else outside the module makes one | [`PoolSnapshot::quote_perp`](../math/DESIGN.md) and [`PoolSnapshot::ends_on_tick`](../math/DESIGN.md), the exposure to quote; [`TakerQuote`](../math/DESIGN.md), the exposure filled; [`MakerState`](../math/DESIGN.md), a position's delta; [`UsdcDelta::per`](amount.rs#L214). The strategy layer's trade parameters, where the sign is the side. |
-| [`Price`](price.rs#L26) | USDC per unit of the market's token, Q96; the representation is the type's own and the accessor names it. Scales by any [`Factor`](factor.rs#L46) with `*` — a stop, a landing zone, a buffer — and divides by another price into the plain `f64` a basis is one less than. Both take their product in 512 bits; the scaled price is exact to the Q96 unit, and the ratio is exact to 1e-18 until it becomes an `f64`, which makes it a reading for a judgement, never an input to arithmetic the chain will check | [`Mark::fair_price`](../math/DESIGN.md), the price the contract values at; [`fair_price`](../math/DESIGN.md), the deployed port; [`SqrtPrice::squared`](price.rs#L207), the one crossing from a root; [`Price::at_tick`](../math/tick.rs#L324), a tick's price; [`TickRange::geomean`](../math/DESIGN.md), a band's centre; [`UsdcAtoms::per`](amount.rs#L170) and [`UsdcDelta::per`](amount.rs#L214), the price two legs of a fill imply; `*` by a factor | [`fair_price`](../math/DESIGN.md), as each of its four inputs; [`Mark::advanced`](../math/DESIGN.md), as the pool price and the index; [`PerpAtoms::value_at`](amount.rs#L235) and [`UsdcAtoms::perp_at`](amount.rs#L146), as what values and sizes an amount; [`AccruedMakerSnapshot::with_mark`](../math/DESIGN.md) and [`StateAt::maker_equities_at_mark`](../client/DESIGN.md), as a what-if mark; [`TickRange::between`](../math/DESIGN.md), as the two ends of a band; [`Price::tick`](../math/tick.rs#L314), the exact route to a tick. |
-| [`SqrtPrice`](price.rs#L36) | Q96 square root of a price. Conversion from Price takes the floored integer root. | [`get_sqrt_ratio_at_tick`](../math/DESIGN.md), the exact path from a tick; [`TickRange::sqrt_bounds`](../math/DESIGN.md), a range's two ends; `TryFrom<Price>`, the root of a price; [`Era::swap_sqrt_price_limits`](../client/DESIGN.md); [`StateAt::pool_sqrt_price`](../client/DESIGN.md), the pool's price at a block. | [`get_tick_at_sqrt_ratio`](../math/DESIGN.md), [`band_capacity`](../math/DESIGN.md), [`band_amounts`](../math/DESIGN.md), [`amounts_for_liquidity`](../math/DESIGN.md), [`liquidity_for_capacity`](../math/DESIGN.md), [`liquidity_for_target_ratio`](../math/DESIGN.md), [`PoolSnapshot::quote_to_price`](../math/DESIGN.md), [`Funding::per_sqrt_price`](accumulators.rs#L125). |
-| [`Funding`](accumulators.rs#L31) | cumulative funding, USDC per perp token, Q96 signed: a level the contract only adds to, read as the growth since a checkpoint and never as a level | [`Funding::since`](accumulators.rs#L99) and [`Funding::advanced_by`](accumulators.rs#L110), the difference and the accrual replay | [`MakerMarketSnapshot`](../math/DESIGN.md) and [`MakerState`](../math/DESIGN.md), as the market's level and the position's four checkpoints; [`TickFunding`](../math/DESIGN.md), as a tick's opposite-side checkpoint; [`CumulativesInfo`](../events/DESIGN.md) and [`MarketEvent`](../events/DESIGN.md), as the event's own level. |
-| [`FundingCorrection`](accumulators.rs#L72) | Signed Q128 funding correction on a v1 market. | The v1 cumulatives binding | V1Cumulatives carries the checkpoint. |
-| [`FundingPerSqrtPriceX192`](accumulators.rs#L62) | Signed funding per square root price at the v1 scale. | The v1 cumulatives binding | The funding word in V1Cumulatives |
-| [`FundingPerSqrtPrice`](accumulators.rs#L41) | the same funding per unit of sqrt-price exposure, Q96 signed: the form a maker's within-band leg accumulates in, because a band's exposure is linear in the root | [`Funding::per_sqrt_price`](accumulators.rs#L125), the one crossing from the funding it divides; [`FundingPerSqrtPrice::since`](accumulators.rs#L145) and [`FundingPerSqrtPrice::advanced_by`](accumulators.rs#L154) | one field in each of the four places its undivided twin has one: [`MakerMarketSnapshot`](../math/DESIGN.md), [`MakerState`](../math/DESIGN.md), [`TickFunding`](../math/DESIGN.md) and [`CumulativesInfo`](../events/DESIGN.md). They are the same signed word, subtracted from their own checkpoints a line apart, which is what the two types keep straight. |
-| [`Earnings`](accumulators.rs#L53) | cumulative utilization earnings, USDC per perp token of capacity, Q96 unsigned: the contract only adds, so a checkpoint ahead of it is inconsistent state | [`Earnings::since`](accumulators.rs#L166) and [`Earnings::advanced_by`](accumulators.rs#L175) | [`MakerMarketSnapshot`](../math/DESIGN.md) and [`MakerState`](../math/DESIGN.md), two each for the two sides; [`CumulativesInfo`](../events/DESIGN.md), which carries the paid side under the same shape. |
-| [`FeeGrowth`](accumulators.rs#L79) | Uniswap's fee growth per unit of liquidity, Q128 unsigned and **modular**: the word wraps by design and the difference is still correct across the wrap | nothing public makes one: the maker-equity batch reads the pool's global word and each band tick's outside word, and a crate-private fold turns them into the growth inside a band | [`MakerState`](../math/DESIGN.md), as the band's growth now and at the last checkpoint. |
-| [`LUnits`](liquidity.rs#L42) | liquidity in the pool's own units, unsigned, as a `uint128`: neither asset, but the depth a range holds, and what every concentrated-liquidity formula is linear in. Multiplies by any [`Factor`](factor.rs#L46) and splits as the counts do, the one arithmetic on it that cannot overflow; displays as the whole count it is, since the pool's unit has no fraction | `*` by a share or a factor, and `split_weighted` beside it; [`estimate_liquidity`](../math/DESIGN.md), [`liquidity_for_target_ratio`](../math/DESIGN.md) and [`liquidity_for_capacity`](../math/DESIGN.md), the three ways to size a band; [`LDelta::magnitude`](liquidity.rs#L138) | [`MakerBand`](../math/DESIGN.md), as the depth standing in a range; [`amounts_for_liquidity`](../math/DESIGN.md), whose other three arguments are root prices; [`PoolSnapshot`](../math/DESIGN.md) and [`TakerQuote`](../math/DESIGN.md), as the active depth before and after a swap; [`MakerState`](../math/DESIGN.md); [`OpenMakerParams`](../client/DESIGN.md), [`ExactOpenMakerParams`](../client/DESIGN.md) and [`PerpClient::close_maker`](../client/DESIGN.md); [`LUnits::share_of`](liquidity.rs#L42). The strategy layer's ladders and corridors size in these. |
-| [`LDelta`](liquidity.rs#L73) | a change in liquidity, signed: what an adjust asks for and what a tick's `liquidityNet` stores. Every operation is checked, because unlike a balance there is no supply bound to argue from; `*` by any [`Factor`](factor.rs#L46) and a split are the exceptions, since both only shrink it. Displays as the signed whole count | `*` by a share or a factor, and `split_weighted` beside it; [`LUnits::negated`](liquidity.rs#L104), the delta that closes a band; [`LDelta::negated`](liquidity.rs#L176), the mirror a band's upper tick carries | [`LUnits::checked_add_signed`](liquidity.rs#L83), the one place a depth moves; [`PoolSnapshot::with_liquidity_delta`](../math/DESIGN.md), a what-if band; [`TickLiquidity`](../math/DESIGN.md); [`AdjustMakerParams`](../client/DESIGN.md) and [`MarketEvent`](../events/DESIGN.md). |
+| [`UsdcAtoms`](amount.rs#L26) | USDC the chain holds, in atoms: unsigned, as a balance cannot go below zero; `+` and `sum` are infallible under the supply bound, subtraction is `checked_sub`; multiplies by a [`Factor`](factor.rs#L46). Prints and parses as the exact decimal; from a human `f64` it rounds to the atom | `*` by a factor and `split_weighted`; [`PerpAtoms::value_at`](amount.rs#L235); [`margin_for_liquidity`](../math/DESIGN.md); [`amounts_for_liquidity`](../math/DESIGN.md) and [`band_amounts`](../math/DESIGN.md); [`TakerQuote::amt1_limit`](../math/DESIGN.md); [`TakerFeeRates::max_total_fee`](../math/DESIGN.md), a trade's fee bound; [`V1Payout::net`](../events/receipt/DESIGN.md); [`UtilizationRate::over`](rates.rs#L217); [`StateAt::collateral`](../client/DESIGN.md), a market's USDC at a block | [`estimate_liquidity`](../math/DESIGN.md); [`ExactOpenTakerParams`](../client/DESIGN.md) and [`ExactOpenMakerParams`](../client/DESIGN.md), a trade's margin; [`UsdcAtoms::share_of`](amount.rs#L26), [`UsdcAtoms::perp_at`](amount.rs#L146) and [`UsdcAtoms::per`](amount.rs#L170). The strategy layer, wherever a dollar figure must be exact. |
+| [`UsdcDelta`](amount.rs#L46) | the same atoms, signed; any sum stays inside `i128` under the supply bound. Which way positive points is the **field's**, never the type's, so read the field before adding. `*` by a [`Factor`](factor.rs#L46) and `split` keep the sign. Prints and parses as the exact signed decimal; from a human `f64` it rounds to the atom | `*` and `split_weighted`; [`PerpDelta::value_at`](amount.rs#L258); [`FundingRate::over`](rates.rs#L163) | [`TakerQuote`](../math/DESIGN.md); [`V1Swap`](../events/v1/DESIGN.md) and [`V1PositionState`](../events/v1/DESIGN.md), a swap's USDC leg and a position's; [`UsdcDelta::perp_at`](amount.rs#L198); [`UsdcDelta::per`](amount.rs#L214). The strategy layer's pnl folds, which never sum a float. |
+| [`PerpAtoms`](amount.rs#L36) | the market's own token in atoms, never interchangeable with [`UsdcAtoms`](amount.rs#L26); the same operators and checked subtraction as USDC. Prints and parses as the exact decimal; from a human `f64` it rounds to the atom | `*` and `split_weighted`; the capacity and open-interest reads, keyed by side; [`MarketCapacity::headroom`](../math/DESIGN.md); [`amounts_for_liquidity`](../math/DESIGN.md), as a band's perp leg; [`PerpDelta::magnitude`](amount.rs#L59) | [`liquidity_for_capacity`](../math/DESIGN.md); [`ExactOpenMakerParams`](../client/DESIGN.md), the most perp a maker puts in; [`PerpAtoms::share_of`](amount.rs#L36); [`UsdcAtoms::per`](amount.rs#L170), the token leg a price is implied over. |
+| [`PerpDelta`](amount.rs#L59) | a signed exposure, positive long, as a position's `delta` stores it; `side` reads its [`Side`](side.rs#L20). Multiplies by a [`Factor`](factor.rs#L46) and splits as [`UsdcDelta`](amount.rs#L46) does, keeping the side. Prints and parses exactly; from a human `f64` it rounds to the nearest atom | `*` by a share or a factor, and `split_weighted`; nothing else outside the module makes one | [`PoolSnapshot::quote_perp`](../math/DESIGN.md) and [`PoolSnapshot::ends_on_tick`](../math/DESIGN.md), the exposure to quote; [`TakerQuote`](../math/DESIGN.md), the exposure filled; [`ExactOpenTakerParams`](../client/DESIGN.md), the exposure to open; [`V1PositionState`](../events/v1/DESIGN.md), a position's delta; [`UsdcDelta::per`](amount.rs#L214) and [`FundingRate::over`](rates.rs#L163). The strategy layer's trade parameters, where the sign is the side. |
+| [`Price`](price.rs#L26) | USDC per perp in Q96. Scaling by a [`Factor`](factor.rs#L46) preserves the unit. Dividing two prices gives a display ratio. | [`Mark::fair_price`](../math/DESIGN.md), [`SqrtPrice::squared`](price.rs#L207), [`Price::at_tick`](../math/tick.rs#L324), [`TickRange::geomean`](../math/DESIGN.md), [`UsdcAtoms::per`](amount.rs#L170) and [`UsdcDelta::per`](amount.rs#L214). | [`Emas::advanced`](../math/DESIGN.md) takes spot and index prices. [`PerpAtoms::value_at`](amount.rs#L235) and [`UsdcAtoms::perp_at`](amount.rs#L146) convert amounts. [`TickRange::between`](../math/DESIGN.md) and [`Price::tick`](../math/tick.rs#L314) locate ticks. [`FundingRate::fraction_per_day`](rates.rs#L147) divides the per-perp payment by its mark. |
+| [`SqrtPrice`](price.rs#L36) | Q96 square root of a price. Conversion from Price takes the floored integer root. | [`get_sqrt_ratio_at_tick`](../math/DESIGN.md), the exact path from a tick; [`TickRange::sqrt_bounds`](../math/DESIGN.md), a range's two ends; `TryFrom<Price>`, the root of a price; [`StateAt::pool_sqrt_price`](../client/DESIGN.md), the pool's price at a block. | [`get_tick_at_sqrt_ratio`](../math/DESIGN.md), [`band_capacity`](../math/DESIGN.md), [`band_amounts`](../math/DESIGN.md), [`amounts_for_liquidity`](../math/DESIGN.md), [`liquidity_for_capacity`](../math/DESIGN.md), [`PoolSnapshot::quote_to_price`](../math/DESIGN.md). |
+| [`Funding`](accumulators.rs#L27) | cumulative funding, USDC per perp token, Q96 signed: a level the contract only adds to, read as the growth since a checkpoint and never as a level | [`Funding::since`](accumulators.rs#L83) and [`Funding::advanced_by`](accumulators.rs#L94), the difference and an accrual carried forward | [`V1Cumulatives`](../events/DESIGN.md), as the market's level; [`PositionRow`](../client/DESIGN.md) and [`V1PositionState`](../events/v1/DESIGN.md), as a position's checkpoint; [`V1MakerFunding`](../events/v1/DESIGN.md), as a band's below-range checkpoint; [`V1Event`](../events/v1/DESIGN.md), as a tick's opposite-side checkpoint. |
+| [`FundingCorrection`](accumulators.rs#L57) | cumulative funding correction per unit of maker liquidity, Q128 signed | the cumulatives read and the decoder, from the contract's word | [`V1Cumulatives`](../events/DESIGN.md), which carries the level. |
+| [`FundingPerSqrtPriceX192`](accumulators.rs#L46) | cumulative funding per unit of sqrt-price exposure, Q192 signed: the form a maker's within-band leg accumulates in, because a band's exposure is linear in the root. The same signed word as [`Funding`](accumulators.rs#L27) to a primitive, which is what the two types keep straight | the cumulatives read and the decoder, from the contract's word | [`V1Cumulatives`](../events/DESIGN.md), as the market's level; [`V1MakerFunding`](../events/v1/DESIGN.md), as a band's checkpoint; [`V1Event`](../events/v1/DESIGN.md), as a tick's. |
+| [`Earnings`](accumulators.rs#L37) | cumulative utilization earnings, USDC per perp token of capacity, Q96 unsigned: the contract only adds, so a checkpoint ahead of it is inconsistent state | [`Earnings::since`](accumulators.rs#L106) and [`Earnings::advanced_by`](accumulators.rs#L115) | [`V1Cumulatives`](../events/DESIGN.md), a pair for what makers were paid and a pair for what the reserve was. |
+| [`FeeGrowth`](accumulators.rs#L64) | Uniswap's fee growth per unit of liquidity, Q128 unsigned and **modular**: the word wraps by design and the difference is still correct across the wrap | nothing computes one: the cumulatives read and the decoder fill it from the market's global word | [`V1Cumulatives`](../events/DESIGN.md), as the market's LP fee growth. |
+| [`LUnits`](liquidity.rs#L42) | liquidity in the pool's own units, a `uint128`: neither asset, but the depth a range holds. Multiplies by any [`Factor`](factor.rs#L46) and splits as the counts do; every other operation is checked | `*` by a share or a factor, and `split_weighted`; [`estimate_liquidity`](../math/DESIGN.md) and [`liquidity_for_capacity`](../math/DESIGN.md), the two ways to size a band; [`LDelta::magnitude`](liquidity.rs#L138) | [`MakerBand`](../math/DESIGN.md), the depth standing in a range; [`amounts_for_liquidity`](../math/DESIGN.md); [`PoolSnapshot`](../math/DESIGN.md) and [`TakerQuote`](../math/DESIGN.md), the active depth before and after a swap; [`ExactOpenMakerParams`](../client/DESIGN.md), the depth a maker opens; [`LUnits::share_of`](liquidity.rs#L42). The strategy layer's ladders and corridors. |
+| [`LDelta`](liquidity.rs#L73) | a change in liquidity, signed: what an adjust asks for and what a tick's `liquidityNet` stores. Every operation is checked, because unlike a balance there is no supply bound to argue from; `*` by any [`Factor`](factor.rs#L46) and a split are the exceptions, since both only shrink it. Displays as the signed whole count | `*` by a share or a factor, and `split_weighted` beside it; [`LUnits::negated`](liquidity.rs#L104), the delta that closes a band; [`LDelta::negated`](liquidity.rs#L176), the mirror a band's upper tick carries | [`LUnits::checked_add_signed`](liquidity.rs#L83), the one place a depth moves; [`PoolSnapshot::with_liquidity_delta`](../math/DESIGN.md), a what-if band; [`TickLiquidity`](../math/DESIGN.md); [`ExactAdjustMakerParams`](../client/DESIGN.md) and [`MarketEvent`](../events/DESIGN.md). |
 | [`Side`](side.rs#L20) | long or short: the taker direction, and the key every directional quantity answers to. The sign of a [`PerpDelta`](amount.rs#L59) is the same fact as a number, and `exposure` and `side` cross between them; `long_if` names the side a boolean judgement — buy or sell, below the index or above — comes out as | [`PerpDelta::side`](side.rs#L76), which reads the sign; [`Side::long_if`](side.rs#L41), from a judgement; otherwise the caller, per read or per order | [`PerSide::on`](side.rs#L117) and [`PerSide::on_mut`](side.rs#L125), every side-keyed read; [`MarketCapacity::headroom`](../math/DESIGN.md), [`MarketCapacity::utilization_e6`](../math/DESIGN.md) and [`liquidity_for_capacity`](../math/DESIGN.md). The strategy layer names a side wherever it asks about one or places an order on one. |
-| [`PerSide`](side.rs#L92) | one `T` per side, under the contract's own field names: what every `long_x`/`short_x` pair of fields became. A side is read with `on`, which borrows the value rather than copying it, so a `PerSide` of anything is readable and a count is one deref away; `map`, `zip` and `total` act on both at once | the reads, through the aliases `Capacity` and `OpenInterest`; [`MakerEquityBreakdown::util_earnings`](../math/DESIGN.md), the preview's two legs; the decoder, for every pair an event carries | a field on [`MarketCapacity`](../math/DESIGN.md), [`AccrualInputs`](../math/DESIGN.md), [`MakerMarketSnapshot`](../math/DESIGN.md), [`MakerState`](../math/DESIGN.md), [`MakerEquityBreakdown`](../math/DESIGN.md), [`CumulativesInfo`](../events/DESIGN.md) and [`MakerSettle`](../events/DESIGN.md), and the market snapshot in `client` through the `OpenInterest` alias. The strategy layer's capacity gauges and inventory, which hold one of these wherever they held two numbers. |
-| [`FundingRate`](rates.rs#L70) | the funding rate per day, WAD, signed: positive means longs pay shorts. `int88` on chain, so it always fits an `i128`. `over` is what a notional pays at it across an interval, with the rate's sign | the caller, or a `rates()` read; nothing in the crate derives one | [`AccrualInputs`](../math/DESIGN.md), which turns a day's rate and an elapsed interval into the growth the funding cumulative advances by. The strategy layer's cost estimates, through `over`. |
-| [`UtilizationRate`](rates.rs#L92) | a utilization fee rate per day, WAD, unsigned: the contract charges it and never pays it, and stores it as `uint64`. Separate from the funding rate for exactly that reason — one signed type would either lose this claim or force a check the width already makes. `over` is what a notional is charged at it across an interval | the caller, or a `rates()` read | [`AccrualInputs`](../math/DESIGN.md), one per side, feeding the two utilization legs of the replay. |
+| [`PerSide`](side.rs#L92) | one `T` per side, under the contract's own field names. A side is read with `on`, which borrows; `map`, `zip` and `total` act on both at once | the reads, through the aliases `Capacity` and `OpenInterest`; the decoder, for every pair an event carries | a field on [`MarketCapacity`](../math/DESIGN.md), [`MarketRates`](../client/DESIGN.md), [`V1Cumulatives`](../events/DESIGN.md) and [`V1Event`](../events/v1/DESIGN.md), and the market snapshot in `client` through the `OpenInterest` alias. The strategy layer's capacity gauges and inventory, which hold one of these wherever they held two numbers. |
+| [`FundingRate`](rates.rs#L67) | USD per perp per day in signed WAD. Positive funding charges longs. `over` charges a signed perp balance over one accrual and settlement, following both contract rounding steps. `fraction_per_day` divides by the mark at the touch | the caller, or a `rates()` read; nothing in the crate derives one | [`MarketRates`](../client/DESIGN.md), a market's rate at a block; [`V1Event`](../events/v1/DESIGN.md), at each refresh. [`FundingRate::fraction_per_day`](rates.rs#L147) takes the last mark for display. Strategies use `over` for charges. |
+| [`UtilizationRate`](rates.rs#L89) | a utilization fee rate per day, WAD, unsigned: the contract charges it and never pays it, and stores it as `uint64`. Separate from the funding rate for exactly that reason — one signed type would either lose this claim or force a check the width already makes. `over` is what a notional is charged at it across an interval | the caller, or a `rates()` read | [`MarketRates`](../client/DESIGN.md) and [`V1Event`](../events/v1/DESIGN.md), one per side. |
 | [`Share`](share.rs#L38) | a fraction of a whole the caller chose, as millionths in `[0, 1]`: not a contract word, so its domain is the fraction's own and its wire form is the `0.25` a configuration writes; a [`Factor`](factor.rs#L46), so it sits on the right of `*`. `partition` makes shares from any weights that sum to exactly the whole | the caller, from a fraction or from weights; [`UsdcAtoms::share_of`](amount.rs#L26), [`PerpAtoms::share_of`](amount.rs#L36) and [`LUnits::share_of`](liquidity.rs#L42), what part a count is of another | `*` on every count and delta, where the truncation happens once; the `split_weighted` beside each, where the pieces always sum to the amount. The strategy layer's budgets, pulls and cohort weights. |
-| [`Factor`](factor.rs#L46) | what a quantity is multiplied by: the one trait this module defines, and it is open. `apply` scales a magnitude exactly, truncating toward zero; `is_negative` says whether it flips a sign, which only a delta may take. Implemented by `f64` (to WAD once, exact from there), [`Share`](share.rs#L38), and whatever scalar a strategy defines for itself | the caller: a literal, a configured value, or a type of its own | the right-hand side of `*` on every count, delta and price; [`Ratio::for_leverage`](rates.rs#L248). The strategy layer's `Leverage`, `Skew` and the rest, which implement it by delegating to the float they wrap. |
-| [`Ratio`](rates.rs#L105) | A contract ratio in uint24 millionths. Construction and deserialization check the domain. | [`leverage_to_margin_ratio`](../client/DESIGN.md), the human door over [`Ratio::for_leverage`](rates.rs#L248); [`MakerEquityBreakdown::liquidation_margin_ratio`](../math/DESIGN.md); otherwise a read builds one from a module's `uint24`; [`Era::max_protocol_fee`](../client/DESIGN.md). | [`MarginRatioTriple`](../client/DESIGN.md), [`Fees`](../client/DESIGN.md), [`MakerState`](../math/DESIGN.md), [`MakerEquityBreakdown`](../math/DESIGN.md), [`liquidation_price`](../math/DESIGN.md). |
+| [`Factor`](factor.rs#L46) | what a quantity is multiplied by: the one trait this module defines, and it is open. `apply` scales a magnitude exactly, truncating toward zero; `is_negative` says whether it flips a sign, which only a delta may take. Implemented by `f64` (to WAD once, exact from there), [`Share`](share.rs#L38), and whatever scalar a strategy defines for itself | the caller: a literal, a configured value, or a type of its own | the right-hand side of `*` on every count, delta and price; [`Ratio::for_leverage`](rates.rs#L274). The strategy layer's `Leverage`, `Skew` and the rest, which implement it by delegating to the float they wrap. |
+| [`Ratio`](rates.rs#L102) | A contract ratio in uint24 millionths. Construction and deserialization check the domain. | [`leverage_to_margin_ratio`](../client/DESIGN.md), the human door over [`Ratio::for_leverage`](rates.rs#L274); otherwise a read builds one from a module's `uint24`. | [`MarginRatioTriple`](../client/DESIGN.md), [`Fees`](../client/DESIGN.md), [`LpFeeCurve`](../client/DESIGN.md), [`TakerFeeRates`](../math/DESIGN.md), [`liquidation_price`](../math/DESIGN.md). |
 
 The two right-hand columns are where a unit travels. A link under
 *Produced by* is the function that makes one; under *Consumed by*, a
@@ -296,8 +292,9 @@ path the chain checks.
 - To [`client`](../client/DESIGN.md): a read fills a typed field from a
   contract word, so the narrowing a chain value needs happens once, at
   the read, and is the only place a broken value can enter.
-- To `convert`, which is [`client`](../client/DESIGN.md)'s: the exact door
-  skips it; the human door carries `f64` and scales into these through it.
+- To `convert`, which is [`client`](../client/DESIGN.md)'s: the scaling
+  between a human `f64` and a contract word, which the reads' human views
+  go through and the writes, which take these types, skip.
 - Out to the strategy layer: a strategy holds these wherever a figure must
   be exact, and the `f64` views where a dashboard or a log wants a number.
 
@@ -308,12 +305,12 @@ path the chain checks.
   an integer.
 - **Atom**: the smallest amount of either asset, a millionth. **Count**:
   an unsigned amount. **Delta**: a signed one.
-- **Q96, Q128, WAD, e6**: the encodings, named only by the accessors that
-  hand them back.
+- **Q96, Q128, Q192, WAD, e6**: the encodings, named only by the accessors
+  that hand them back.
 - **The crossing**: an operation between two unit types. The asset pair
   has three — `value_at`, `perp_at` and `per`, one per corner of the
-  equation that relates them — the price pair has `squared` and its root,
-  and funding has `per_sqrt_price`. Nothing else combines two units.
+  equation that relates them — and the price pair has `squared` and its
+  root. Nothing else combines two units.
 - **The human view**: what a type shows a person — the `f64` from `usdc()`
   or `perp()`, lossy and never arithmetic the chain will check, and the
   exact decimal `Display` writes, `5.8` for `5_800_000` atoms. **The
@@ -353,8 +350,7 @@ path the chain checks.
 - **`Price` and `Mark` also convert both ways.** `Mark` is three prices at
   a block and its `fair_price` is a fourth, so prices go in and a price
   comes out. The cycle is the relation itself. `Emas` is the same shape
-  one step earlier: two prices at a touch, `advanced` against the spots,
-  `mark` a price out.
+  one step earlier: two prices at a touch, `advanced` against the spots.
 - **`LUnits` and `LDelta` convert both ways**, for the reason the asset
   pairs do: the pool stores a depth that cannot be negative and an adjust
   asks for a change that can.
@@ -368,11 +364,6 @@ path the chain checks.
   other's `From`: they are different geometry, and the band's price range
   is the third argument that makes them not inverses of one another at a
   different price.
-- **A [`Ratio`](rates.rs#L105) goes into a settle preview and comes back
-  out.** [`MakerEquityBreakdown`](../math/DESIGN.md) stores the ratio the
-  position was opened under and hands it back, because a caller comparing
-  the health ratio to the threshold needs both from the same preview. A
-  value held and returned is not a conversion with two homes.
 - **A [`Share`](share.rs#L38) and each count flow both ways.** A share
   scales a count or a delta through `*` (the `mul` of `Mul<Share>`, and
   the slice of shares `split_weighted` takes), and a count measures itself
@@ -413,16 +404,10 @@ path the chain checks.
   the only one that is fallible. Both facts are defensible — a price has
   no unit word of its own, and a zero word is a failed read — and it is
   still where a new reader stops.
-- **The two utilization payment words have no reader.** The event carries
-  the paid side of the earnings accumulator beside the earned side, and
-  nothing in the crate uses it; it is typed as [`Earnings`](accumulators.rs#L53)
-  because it is the same quantity from the other direction, which the name
-  does not say.
-- **A computed utilization is not a [`Ratio`](rates.rs#L105).**
-  [`MarketCapacity::utilization_e6`](../math/DESIGN.md) still answers in a
-  bare `u32`, because it is derived rather than stored: open interest above
-  capacity is state the contract refuses but a caller can construct, and
-  the result then leaves the `uint24` domain the type enforces. Typing it
-  would mean either a new failure mode or a silent clamp, so it keeps the
-  `Option` whose `None` already means "the contract would pass a sentinel
-  here".
+- **Two accumulators have no `since`.**
+  [`FundingPerSqrtPriceX192`](accumulators.rs#L46) and
+  [`FundingCorrection`](accumulators.rs#L57) retain their raw words for replay and receipt reconciliation.
+- **A computed utilization is not a [`Ratio`](rates.rs#L102).**
+  [`MarketCapacity::utilization_e6`](../math/DESIGN.md) answers in a bare
+  `u32`. It is capped at `1e6` as the contract caps it, so it fits the
+  type's domain, and typing it is owed.

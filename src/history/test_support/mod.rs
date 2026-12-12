@@ -17,17 +17,20 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use alloy::network::Ethereum;
-use alloy::primitives::{Address, B256, Bytes, Log as PrimitiveLog, LogData};
+use alloy::primitives::{Address, B256, Bytes, Log as PrimitiveLog, LogData, keccak256};
 use alloy::providers::RootProvider;
 use alloy::rpc::client::RpcClient;
 use alloy::rpc::json_rpc::{
     ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
 };
-use alloy::rpc::types::{Block, Filter, Log};
-use alloy::sol_types::SolEvent;
+use alloy::rpc::types::{Block, Filter, Log, TransactionRequest};
+use alloy::sol_types::{SolCall, SolEvent, SolValue};
 use alloy::transports::{TransportError, TransportErrorKind, TransportFut};
 use serde_json::value::RawValue;
 use tower::Service;
+
+use crate::client::{ARBITRUM_CHAIN_ID, ChainDeployments};
+use crate::contracts::v1::{Perp, PerpGuardHook, PoolKey};
 
 /// How the node answers an `eth_getLogs` range it accepts.
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +76,7 @@ impl Drop for InFlight {
 pub struct FakeNode {
     logs: Arc<Vec<Log>>,
     max_span: u64,
+    registered_market: Option<Address>,
     max_results: usize,
     mode: Mode,
     head: Option<u64>,
@@ -86,6 +90,7 @@ impl FakeNode {
     pub fn new(logs: Vec<Log>, max_span: u64) -> Self {
         Self {
             logs: Arc::new(logs),
+            registered_market: None,
             max_span,
             max_results: usize::MAX,
             mode: Mode::Serve,
@@ -93,6 +98,12 @@ impl FakeNode {
             latency: None,
             state: Arc::default(),
         }
+    }
+
+    /// Serve an Arbitrum One pool key and its canonical guard registration for market-read tests.
+    pub fn with_registered_market(mut self, perp: Address) -> Self {
+        self.registered_market = Some(perp);
+        self
     }
 
     /// Delay every answer by `latency` (tokio time, so paused-clock tests
@@ -147,7 +158,34 @@ impl FakeNode {
         params: Option<&RawValue>,
     ) -> Result<ResponsePayload, TransportError> {
         match method {
-            "eth_chainId" => Ok(success(&format!("0x{CHAIN_ID:x}"))),
+            "eth_chainId" => {
+                let id = self
+                    .registered_market
+                    .map_or(CHAIN_ID, |_| ARBITRUM_CHAIN_ID);
+                Ok(success(&format!("0x{id:x}")))
+            }
+            "eth_call" if self.registered_market.is_some() => {
+                let (request, _): (TransactionRequest, serde_json::Value) =
+                    serde_json::from_str(params.unwrap().get()).unwrap();
+                let input = request.input.input().unwrap();
+                let hook = ChainDeployments::ARBITRUM.v1_perp_guard_hook;
+                let key = PoolKey {
+                    currency0: Address::ZERO,
+                    currency1: Address::ZERO,
+                    fee: Default::default(),
+                    tickSpacing: 30i32.try_into().unwrap(),
+                    hooks: hook,
+                };
+                let result = if input.as_ref() == Perp::poolKeyCall::SELECTOR {
+                    Perp::poolKeyCall::abi_encode_returns(&key)
+                } else {
+                    assert_eq!(request.to.unwrap().to(), Some(&hook));
+                    let query = PerpGuardHook::perpsCall::abi_decode(input).unwrap();
+                    assert_eq!(query.poolId, keccak256(key.abi_encode()));
+                    PerpGuardHook::perpsCall::abi_encode_returns(&self.registered_market.unwrap())
+                };
+                Ok(success(&Bytes::from(result)))
+            }
             "eth_blockNumber" => {
                 let head = self.head.unwrap_or_else(|| {
                     self.logs

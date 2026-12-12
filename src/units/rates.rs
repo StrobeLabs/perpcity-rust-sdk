@@ -16,20 +16,17 @@
 
 use std::time::Duration;
 
-use alloy::primitives::U256;
+use alloy::primitives::{I256, U256};
 
-use crate::constants::WAD;
+use crate::constants::{INTERVAL, Q96, WAD};
 use crate::errors::ValidationError;
 
-use super::fixed_point::{Rounding, mul_div};
-use super::{BIGINT_1E6, F64_1E6, F64_WAD, Factor, UsdcAtoms, UsdcDelta};
+use super::fixed_point::{Rounding, mul_div, s_full_mul_div, to_i256};
+use super::{BIGINT_1E6, F64_1E6, F64_WAD, Factor, PerpDelta, Price, UsdcAtoms, UsdcDelta};
 
 /// The largest value a `uint24` holds, which is the domain of every ratio
 /// the margin and fee modules store.
 const MAX_E6: u32 = (1 << 24) - 1;
-
-/// Seconds in the day a rate is quoted per.
-const SECS_PER_DAY: u64 = 86_400;
 
 /// `notional` at a per-day WAD rate over `elapsed`, truncated toward zero.
 /// The notional-seconds product fits `U256` (a `u128` count by a `u64` of
@@ -40,14 +37,14 @@ fn accrued(wad: u128, elapsed: Duration, notional: UsdcAtoms) -> u128 {
     let atoms = mul_div(
         notional_seconds,
         U256::from(wad),
-        WAD * U256::from(SECS_PER_DAY),
+        WAD * U256::from(INTERVAL),
         Rounding::TowardZero,
     )
     .expect("an accrual on a bounded notional fits U256");
     u128::try_from(atoms).expect("an accrual on a bounded notional fits u128")
 }
 
-/// The funding rate, per day, WAD encoded.
+/// Funding in USD per perp per day, WAD encoded.
 ///
 /// Signed, and the sign is the direction: positive means longs pay shorts.
 /// The contract stores it as `int88`, so it always fits an `i128`.
@@ -137,26 +134,55 @@ impl FundingRate {
         self.0 < 0
     }
 
-    /// The rate as a person reads it: a fraction of position value per day.
-    ///
-    /// Lossy, and never arithmetic the chain will check.
-    pub fn per_day(self) -> f64 {
+    /// Funding in USD per perp per day, for display.
+    pub fn usd_per_perp_per_day(self) -> f64 {
         self.0 as f64 / F64_WAD
     }
 
-    /// What `notional` pays at this rate over `elapsed`: positive when a
-    /// long pays, as the rate is. Whole seconds, as the contract accrues;
-    /// truncated toward zero.
-    pub fn over(self, elapsed: Duration, notional: UsdcAtoms) -> UsdcDelta {
-        let magnitude = UsdcDelta::new(
-            i128::try_from(accrued(self.0.unsigned_abs(), elapsed, notional))
-                .expect("an accrual on a bounded notional fits i128"),
-        );
-        if self.is_negative() {
-            -magnitude
-        } else {
-            magnitude
+    /// Daily funding as a fraction of the mark at the touch that set it.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::InvalidPrice`] for a zero mark.
+    pub fn fraction_per_day(self, last_mark: Price) -> Result<f64, ValidationError> {
+        if last_mark.is_zero() {
+            return Err(ValidationError::InvalidPrice {
+                reason: "a funding fraction requires a nonzero mark".into(),
+            });
         }
+        Ok(self.usd_per_perp_per_day() * f64::from(Q96) / f64::from(last_mark.x96()))
+    }
+
+    /// Funding charged to a signed perp balance over one accrual interval.
+    /// The contract floors elapsed days in Q96, truncates accrued funding
+    /// per perp toward zero, then rounds the position charge toward +∞.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::Overflow`] when the charge exceeds [`UsdcDelta`].
+    pub fn over(
+        self,
+        elapsed: Duration,
+        exposure: PerpDelta,
+    ) -> Result<UsdcDelta, ValidationError> {
+        let days = U256::from(elapsed.as_secs()) * Q96 / U256::from(INTERVAL);
+        let accrued = s_full_mul_div(
+            I256::unchecked_from(self.0),
+            to_i256(days, "funding elapsed days")?,
+            WAD,
+            Rounding::TowardZero,
+        )?;
+        let charge = s_full_mul_div(
+            I256::unchecked_from(exposure.atoms()),
+            accrued,
+            Q96,
+            Rounding::Up,
+        )?;
+        i128::try_from(charge)
+            .map(UsdcDelta::new)
+            .map_err(|_| ValidationError::Overflow {
+                context: "funding charged to perp balance".into(),
+            })
     }
 }
 
@@ -376,29 +402,47 @@ mod tests {
         );
     }
 
-    /// A rate over an interval on a notional is the payment, truncated to
-    /// the atom, with the rate's own sign.
     #[test]
-    fn a_rate_accrues_over_an_interval() {
-        // 1% per day on 1_000 USDC for half a day is 5 USDC.
-        let rate = FundingRate::from_wad(10_000_000_000_000_000);
-        let notional = UsdcAtoms::new(1_000_000_000);
-        let half_day = Duration::from_secs(43_200);
-        assert_eq!(rate.over(half_day, notional), UsdcDelta::new(5_000_000));
+    fn funding_uses_perp_exposure_and_the_contracts_two_roundings() {
+        let rate = FundingRate::from_wad(50_000_000_000_000_000);
+        let day = Duration::from_secs(INTERVAL);
+        let long = PerpDelta::new(1_000_000);
         assert_eq!(
-            FundingRate::from_wad(-10_000_000_000_000_000).over(half_day, notional),
-            UsdcDelta::new(-5_000_000),
-            "shorts paying is the negative"
+            rate.fraction_per_day(Price::from_x96(Q96 * U256::from(25)))
+                .unwrap(),
+            0.002
         );
+        assert_eq!(rate.over(day, long).unwrap(), UsdcDelta::new(50_000));
+        assert_eq!(rate.over(day, -long).unwrap(), UsdcDelta::new(-49_999));
+        let negative = FundingRate::from_wad(-rate.wad());
+        assert_eq!(negative.over(day, long).unwrap(), UsdcDelta::new(-49_999));
+        assert_eq!(negative.over(day, -long).unwrap(), UsdcDelta::new(50_000));
+        assert_eq!(rate.over(Duration::ZERO, long).unwrap(), UsdcDelta::ZERO);
+        assert_eq!(
+            rate.over(Duration::from_secs(1), PerpDelta::new(1))
+                .unwrap(),
+            UsdcDelta::new(1)
+        );
+        assert!(
+            FundingRate::from_wad(i128::MAX)
+                .over(Duration::MAX, PerpDelta::new(i128::MAX))
+                .is_err()
+        );
+        assert!(rate.fraction_per_day(Price::from_x96(U256::ZERO)).is_err());
+        assert!(
+            rate.fraction_per_day(Price::from_x96(U256::from(1)))
+                .unwrap()
+                .is_finite()
+        );
+    }
+
+    #[test]
+    fn utilization_is_charged_on_notional() {
+        let half_day = Duration::from_secs(43_200);
+        let notional = UsdcAtoms::new(1_000_000_000);
         assert_eq!(
             UtilizationRate::from_wad(10_000_000_000_000_000).over(half_day, notional),
             UsdcAtoms::new(5_000_000)
-        );
-        assert_eq!(rate.over(Duration::ZERO, notional), UsdcDelta::ZERO);
-        // Sub-atom accruals truncate rather than round up.
-        assert_eq!(
-            rate.over(Duration::from_secs(1), UsdcAtoms::new(1)),
-            UsdcDelta::ZERO
         );
     }
 
@@ -408,7 +452,7 @@ mod tests {
     fn a_funding_rate_is_signed_and_a_fee_rate_is_not() {
         let longs_pay = FundingRate::from_wad(840_374_978_539_967_329);
         assert!(!longs_pay.is_negative());
-        assert!((longs_pay.per_day() - 0.840_374_978_539_967_3).abs() < 1e-15);
+        assert!((longs_pay.usd_per_perp_per_day() - 0.840_374_978_539_967_3).abs() < 1e-15);
         assert!(FundingRate::from_wad(-1).is_negative());
 
         let fee = UtilizationRate::from_wad(10_000_000_000_000_000);

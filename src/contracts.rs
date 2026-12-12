@@ -1,36 +1,23 @@
 //! On-chain contract bindings generated via Alloy's `sol!` macro.
 //!
-//! Two contract builds are live on Arbitrum One and the bindings cover both:
+//! The market's own contracts are bound in [`v1`], from the ABI of the
+//! audited `v1.0.0` deployment: `Perp`, `PerpFactory`,
+//! `WithdrawalController`, `PerpGuardHook`, the beacon and the module
+//! interfaces. This module holds what is not PerpCity's: the Uniswap V4
+//! PoolManager a market's pool lives in, the collateral token, Multicall3
+//! and Circle's CCTP.
 //!
-//! - **build `58b42b7`** (the markets created before 2026-10-05): every
-//!   function and struct in [`Perp`], and the tailed close events in
-//!   [`PerpDeployedEvents`] plus `Perp::TakerClosed`;
-//! - **`v0.2.2-upgradeable`** (tag `198559a`; the markets on factory
-//!   `0x90C8cb83C4257156bf3eE0C9bB8f164B20A04da1`): the same views and
-//!   trade entry points, plus what [`PerpV022`] declares — the partial
-//!   `liquidate*` selectors, the untailed `TakerClosed`, the hooked pool
-//!   and the UUPS surface. It has no `emas()`; the stored pair is read from
-//!   storage slot 11 on both builds.
-//!
-//! Struct shapes, trade and view selectors, `createPerp` and `PerpCreated`
-//! are identical across the two. A market's build is read from its pool
-//! key: a `58b42b7` pool has no hook, a `v0.2.2` pool carries the
-//! `PerpGuardHook`. Neither build is the audited `v1.0.0`, which has its
-//! own bindings in [`v1`].
-//!
-//! Architecture: `PerpFactory` creates `Perp` contracts. There is no
-//! `PerpManager` — each market is its own `Perp` contract (ERC721 for position
-//! NFTs), identified by its contract address. Positions are keyed by `posId`
-//! (the ERC721 token id) within that `Perp`. The SDK interacts with an
-//! individual `Perp` contract for all trading and reads.
+//! Architecture: `PerpFactory` creates `Perp` contracts. Each market is its
+//! own `Perp` contract, identified by its address, and a position is an id
+//! in it with one recorded owner.
 //!
 //! Units (from `Structs.sol`): prices scaled by 2^96; margin/USD/fees in USDC
 //! decimals (6); fee & margin-ratio params scaled by 1e6; funding & utilization
 //! rates scaled by 1e18 per day. `BalanceDelta` packs `int128 amount0` (perp)
 //! and `int128 amount1` (USD) into an `int256`; positive = asset, negative = debt.
 
-// `sol!`-generated RPC methods mirror the Solidity arity; e.g.
-// `PerpFactory::createPerp` legitimately takes 7 params, which trips clippy's
+// `sol!`-generated RPC methods mirror the Solidity arity; CCTP's
+// `depositForBurn` takes seven params, which trips clippy's
 // `too_many_arguments` lint on generated code.
 #![allow(clippy::too_many_arguments)]
 #![doc = "\n\nThe design of this module: [`src/contracts/DESIGN.md`](https://github.com/StrobeLabs/perpcity-rust-sdk/blob/main/src/contracts/DESIGN.md)."]
@@ -40,16 +27,22 @@ use alloy::sol;
 pub mod v1;
 
 sol! {
+    // ═══════════════════════════════════════════════════════════════════
+    //  Uniswap V4 PoolManager
+    // ═══════════════════════════════════════════════════════════════════
+
     /// Uniswap V4 PoolManager surface used by the SDK.
     ///
-    /// `extsload` feeds the local quoter and the maker-equity reads from
-    /// block-pinned storage. `ModifyLiquidity` is the pool's liquidity
+    /// `extsload` feeds the local quoter from block-pinned storage. `ModifyLiquidity` is the pool's liquidity
     /// event: perp pools are vanilla V4 pools, so a maker open/adjust emits
     /// it from the PoolManager with `sender` = the Perp and `salt` = the
     /// position id. `Initialize` and `Swap` state the pool's exact price and
     /// tick, which a liquidity change's amounts are computed at.
     #[sol(rpc)]
     interface IPoolManagerState {
+        /// A V4 cast failed, including liquidity overflow or underflow.
+        error SafeCastOverflow();
+
         /// Liquidity added to (`liquidityDelta > 0`) or removed from a pool's
         /// tick range.
         event ModifyLiquidity(
@@ -171,5 +164,55 @@ sol! {
 
         function getEthBalance(address addr)
             external view returns (uint256 balance);
+    }
+}
+
+/// Selectors and topics of bindings outside PerpCity's own contracts.
+#[cfg(test)]
+mod abi_lock {
+    use alloy::primitives::b256;
+    use alloy::sol_types::{SolError, SolEvent};
+
+    use super::*;
+
+    #[test]
+    fn v4_liquidity_overflow_selector_matches_the_pool_manager() {
+        // LiquidityMath.addDelta in the v4-core dependency pinned by v1.0.0.
+        assert_eq!(
+            IPoolManagerState::SafeCastOverflow::SELECTOR,
+            [0x93, 0xda, 0xfd, 0xf1]
+        );
+    }
+
+    #[test]
+    fn event_signatures_match_the_live_contracts() {
+        // The topic0 the live PoolManager (0x360e68faccca8ca495c1b759fd9eee466db9fb32,
+        // Arbitrum One) emits for every perp pool's liquidity change.
+        assert_eq!(
+            IPoolManagerState::ModifyLiquidity::SIGNATURE,
+            "ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"
+        );
+        assert_eq!(
+            IPoolManagerState::ModifyLiquidity::SIGNATURE_HASH,
+            b256!("f208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec")
+        );
+        // And for a pool's creation and its swaps.
+        assert_eq!(
+            IPoolManagerState::Initialize::SIGNATURE_HASH,
+            b256!("dd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438")
+        );
+        assert_eq!(
+            IPoolManagerState::Swap::SIGNATURE_HASH,
+            b256!("40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f")
+        );
+        assert_eq!(
+            IERC20::Transfer::SIGNATURE_HASH,
+            b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
+        );
+        // The beacon's print, in the `v1` binding.
+        assert_eq!(
+            v1::IBeacon::IndexUpdated::SIGNATURE_HASH,
+            b256!("acfc085c9be45d2b3f9e5c09a19d4a95749cc16939519c13e090de3a4cb192c6")
+        );
     }
 }

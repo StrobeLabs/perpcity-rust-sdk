@@ -176,3 +176,22 @@ async fn range_rejections_narrow_to_a_single_block() {
         assert_eq!(node.requests().last(), Some(&(0, 0)), "{mode:?}");
     }
 }
+
+/// A timeout narrows the range as a rejection does; at one block it is the
+/// transport's error, which a retry may answer, not a refusal.
+#[tokio::test]
+async fn a_timeout_narrows_and_stays_transient_at_one_block() {
+    for message in ["request timed out", "execution timeout"] {
+        let node = FakeNode::new(Vec::new(), u64::MAX).with_mode(Mode::RpcError(-32_603, message));
+        let error = get_logs_chunked(&node.provider(), &filter(), 0, 3)
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{message}: {error}");
+        assert!(!matches!(
+            error,
+            PerpCityError::Contract(ContractError::LogsRejected { .. })
+        ));
+        assert_eq!(node.requests().first(), Some(&(0, 3)), "{message}");
+        assert_eq!(node.requests().last(), Some(&(0, 0)), "{message}");
+    }
+}

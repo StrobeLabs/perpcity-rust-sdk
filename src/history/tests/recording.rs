@@ -66,7 +66,10 @@ async fn a_recording_holds_the_raw_logs_and_decodes_to_the_tape_offline() {
         keccak256(fs::read(dir.join("logs.jsonl")).unwrap()),
         "the manifest hashes the file as written"
     );
-    let scanned = history.market_tape(addresses(), 0, Some(30)).await.unwrap();
+    let scanned = history
+        .market_tape(&mut addresses(), 0, Some(30))
+        .await
+        .unwrap();
     assert_eq!(
         read.tape().unwrap(),
         scanned,
@@ -120,17 +123,15 @@ async fn a_tail_check_holds_against_its_chain_and_fails_against_another() {
     assert!(!check.holds());
 }
 
-/// A recording of a `v1.0.0` market holds a `TickInitialized` (a topic the
-/// earlier builds share, whose third word is X192 on `v1.0.0`) and the
-/// `MakerOpened` of the same transaction. The raw capture succeeds; its
-/// tape is refused rather than built without the maker and with the tick
-/// checkpoint at the wrong scale.
+/// A recording names its withdrawal controller and reads back as the
+/// market's tape; a manifest of another format is refused by its format,
+/// not read as this one.
 #[tokio::test]
-async fn a_recording_of_v1_events_refuses_its_tape() {
+async fn a_recording_of_another_format_is_refused() {
     use alloy::primitives::{I256, Signed};
 
-    use crate::client::Era;
     use crate::contracts::v1;
+    use crate::events::V1Event;
 
     let tick = v1::Perp::TickInitialized {
         tick: Signed::try_from(-60).unwrap(),
@@ -156,19 +157,43 @@ async fn a_recording_of_v1_events_refuses_its_tape() {
     ];
     let node = FakeNode::new(logs, u64::MAX).with_head(30);
     let history = History::new(node.provider()).with_lag(0);
-    let recording = history.record(addresses(), 0, Some(30)).await.unwrap();
-    assert_eq!(recording.logs().len(), 2, "the raw capture keeps both logs");
+    let addresses = TapeAddresses {
+        withdrawal_controller: Some(Address::repeat_byte(0xC7)),
+        ..addresses()
+    };
+    let recording = history
+        .record(addresses.clone(), 0, Some(30))
+        .await
+        .unwrap();
+    assert_eq!(recording.logs().len(), 2);
+    assert_eq!(recording.manifest().undecodable, 0);
+    let dir = scratch_dir("recording-format");
+    recording.write(&dir).unwrap();
+    let read = Recording::read(&dir).unwrap();
+    assert_eq!(read.manifest().addresses, addresses);
+    let tape = read.tape().unwrap();
+    assert!(matches!(
+        tape[0].event,
+        MarketEvent::V1(V1Event::TickInitialized { tick: -60, .. })
+    ));
+    assert!(matches!(
+        tape[1].event,
+        MarketEvent::V1(V1Event::MakerOpened { liquidity, .. }) if liquidity.units() == 1_000
+    ));
 
-    let err = recording.tape().unwrap_err();
+    let manifest = dir.join("manifest.json");
+    let mut other: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    other["format"] = 1.into();
+    fs::write(&manifest, other.to_string()).unwrap();
+    let err = Recording::read(&dir).unwrap_err();
     assert!(
         matches!(
-            err,
-            PerpCityError::Contract(ContractError::UnsupportedEra {
-                era: Era::V1,
-                operation: "recording_tape",
-            })
+            &err,
+            PerpCityError::Validation(ValidationError::DecodeFailed { context })
+                if context.contains("recording format 1")
         ),
         "{err}"
     );
-    assert!(!err.is_transient());
+    fs::remove_dir_all(&dir).ok();
 }

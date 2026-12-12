@@ -33,7 +33,11 @@ async fn a_zero_address_is_refused_by_every_reader_before_any_request() {
     );
     let mut addresses = addresses();
     addresses.pool_manager = Address::ZERO;
-    refused_config(market_tape(&provider, addresses, 0, 10).await.unwrap_err());
+    refused_config(
+        market_tape(&provider, &mut addresses, 0, 10)
+            .await
+            .unwrap_err(),
+    );
     refused_config(
         beacon_prints(&provider, Address::ZERO, 0, 10)
             .await

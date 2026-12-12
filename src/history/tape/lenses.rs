@@ -1,12 +1,10 @@
 //! Typed views over a run of a tape, as `str` has `lines`: the swaps, the
 //! prints, and the rows about one position, each a filtering iterator that
-//! yields a record with its point. The marks a lens yields are the ones
-//! the replay's activity fold keeps as arrivals, so a question asked of a
-//! tape and of a replay is asked in one vocabulary.
+//! yields a record with its point.
 
 use alloy::primitives::U256;
 
-use crate::events::{MarketEvent, SwapInfo};
+use crate::events::{MarketEvent, V1Event, V1Swap};
 use crate::history::fold::Arrival;
 use crate::units::Price;
 
@@ -31,16 +29,22 @@ pub struct Swap {
     /// What the swap was for.
     pub action: SwapAction,
     /// What moved, at what price, for what fees.
-    pub info: SwapInfo,
+    pub info: V1Swap,
 }
 
 impl Swap {
     /// The swap an event carries, if it is a taker's trade.
     pub fn of(event: &MarketEvent) -> Option<Self> {
         let (pos_id, action, info) = match *event {
-            MarketEvent::TakerOpened { pos_id, swap } => (pos_id, SwapAction::Opened, swap),
-            MarketEvent::TakerAdjusted { pos_id, swap, .. } => (pos_id, SwapAction::Adjusted, swap),
-            MarketEvent::TakerClosed { pos_id, swap, .. } => (pos_id, SwapAction::Closed, swap),
+            MarketEvent::V1(V1Event::TakerOpened { pos_id, swap, .. }) => {
+                (pos_id, SwapAction::Opened, swap)
+            }
+            MarketEvent::V1(V1Event::TakerAdjusted(change)) => {
+                (change.pos_id, SwapAction::Adjusted, change.swap)
+            }
+            MarketEvent::V1(V1Event::TakerClosed(change)) => {
+                (change.pos_id, SwapAction::Closed, change.swap)
+            }
             _ => return None,
         };
         Some(Self {
@@ -59,19 +63,8 @@ impl Positioned for Swap {
 
 /// The position an event is about, for the kinds that are about one.
 fn position_of(event: &MarketEvent) -> Option<U256> {
-    match *event {
-        MarketEvent::MakerOpened { pos_id }
-        | MarketEvent::MakerAdjusted { pos_id, .. }
-        | MarketEvent::MakerConverted { pos_id, .. }
-        | MarketEvent::MakerClosed { pos_id, .. }
-        | MarketEvent::MakerLiquidated { pos_id, .. }
-        | MarketEvent::MakerBackstopped { pos_id, .. }
-        | MarketEvent::TakerOpened { pos_id, .. }
-        | MarketEvent::TakerAdjusted { pos_id, .. }
-        | MarketEvent::TakerClosed { pos_id, .. }
-        | MarketEvent::TakerLiquidated { pos_id, .. }
-        | MarketEvent::TakerBackstopped { pos_id, .. }
-        | MarketEvent::PositionTransferred { pos_id, .. } => Some(pos_id),
+    match event {
+        MarketEvent::V1(event) => event.pos_id(),
         _ => None,
     }
 }
@@ -91,8 +84,10 @@ impl TapeSlice {
         })
     }
 
-    /// Every row about position `pos_id`: its trades, settlements,
-    /// liquidations and transfers, in chain order.
+    /// Every market event about position `pos_id`: its trades,
+    /// settlements, liquidations and owner updates, in chain order. The
+    /// PoolManager's `ModifyLiquidity` rows, whose salt carries a maker's
+    /// id, are not among them.
     pub fn of_position(&self, pos_id: U256) -> impl Iterator<Item = &TapeEvent> + '_ {
         self.iter()
             .filter(move |row| position_of(&row.event) == Some(pos_id))
@@ -104,9 +99,38 @@ mod tests {
     use alloy::primitives::Address;
 
     use super::*;
+    use crate::events::{V1PositionState, V1TakerChange};
     use crate::history::tape::Tape;
     use crate::history::test_support::tape::{price, row, swap};
-    use crate::units::{UsdcAtoms, UsdcDelta};
+    use crate::units::{Funding, PerpDelta, UsdcAtoms, UsdcDelta};
+
+    const OWNER: Address = Address::repeat_byte(0x0A);
+
+    /// Position 1 swapping, with nothing else settled.
+    fn change(swap: V1Swap) -> V1TakerChange {
+        V1TakerChange {
+            pos_id: U256::from(1),
+            owner: OWNER,
+            margin_delta: UsdcDelta::ZERO,
+            swap,
+            funding: UsdcDelta::ZERO,
+            util_fees: UsdcAtoms::ZERO,
+            position: V1PositionState {
+                perp: PerpDelta::ZERO,
+                usd: UsdcDelta::ZERO,
+                margin: UsdcAtoms::ZERO,
+                last_cuml_funding: Funding::ZERO,
+            },
+        }
+    }
+
+    fn owner_updated(pos_id: u64) -> MarketEvent {
+        MarketEvent::V1(V1Event::PositionOwnerUpdated {
+            pos_id: U256::from(pos_id),
+            old_owner: Address::ZERO,
+            new_owner: OWNER,
+        })
+    }
 
     fn tape() -> Tape {
         Tape::new(vec![
@@ -114,49 +138,26 @@ mod tests {
             row(
                 2,
                 0,
-                MarketEvent::TakerOpened {
+                MarketEvent::V1(V1Event::TakerOpened {
                     pos_id: U256::from(1),
+                    owner: OWNER,
+                    margin: UsdcAtoms::new(10_000_000),
                     swap: swap(1_000, price(41), 0),
-                },
+                    last_cuml_funding: Funding::ZERO,
+                }),
             ),
-            row(
-                2,
-                1,
-                MarketEvent::PositionTransferred {
-                    from: Address::ZERO,
-                    to: Address::repeat_byte(0x0A),
-                    pos_id: U256::from(1),
-                },
-            ),
+            row(2, 1, owner_updated(1)),
             row(
                 3,
                 0,
-                MarketEvent::TakerAdjusted {
-                    pos_id: U256::from(1),
-                    swap: swap(500, price(42), 0),
-                    funding: UsdcDelta::ZERO,
-                    util_fees: UsdcAtoms::ZERO,
-                },
+                MarketEvent::V1(V1Event::TakerAdjusted(change(swap(500, price(42), 0)))),
             ),
-            row(
-                3,
-                1,
-                MarketEvent::MakerOpened {
-                    pos_id: U256::from(2),
-                },
-            ),
+            row(3, 1, owner_updated(2)),
             row(4, 0, MarketEvent::IndexUpdated { index: price(43) }),
             row(
                 5,
                 0,
-                MarketEvent::TakerClosed {
-                    pos_id: U256::from(1),
-                    swap: swap(-1_500, price(44), 0),
-                    funding: UsdcDelta::ZERO,
-                    util_fees: UsdcAtoms::ZERO,
-                    liquidation_fee: UsdcAtoms::ZERO,
-                    is_liquidation: false,
-                },
+                MarketEvent::V1(V1Event::TakerClosed(change(swap(-1_500, price(44), 0)))),
             ),
         ])
         .unwrap()
@@ -192,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn a_positions_rows_are_its_trades_and_transfers_and_no_one_elses() {
+    fn a_positions_rows_are_its_trades_and_owner_updates_and_no_one_elses() {
         let tape = tape();
         let blocks: Vec<(u64, u64)> = tape
             .of_position(U256::from(1))
