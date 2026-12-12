@@ -227,56 +227,6 @@ pub(super) fn multicall_error(e: MulticallError) -> PerpCityError {
         .into(),
     }
 }
-
-/// Which contract build a market runs, read once from its pool key's hook
-/// against the chain's [`ChainDeployments`](super::ChainDeployments)
-/// ([`ChainDeployments::era_of`](super::ChainDeployments::era_of)) and
-/// fixed for the market's life. [`MarketReader::era`] answers it.
-///
-/// `Legacy` and `Upgradeable` share every view and trade selector and
-/// differ in how a liquidation is called, in what a close event carries,
-/// and in what their liquidation tests check; the health ports in `math`
-/// are the upgradeable build's. `V1` shares no struct shape, trade
-/// selector or position event with them ([`crate::contracts::v1`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Era {
-    /// Build `58b42b7`: whole-position 2-arg liquidations, tailed close
-    /// events, a hookless pool.
-    Legacy,
-    /// `v0.2.2-upgradeable` (tag `198559a`): an ERC-1967 proxy, 3-arg
-    /// liquidations by amount, untailed close events plus `*Liquidated`,
-    /// a pool guarded by the chain's `v0.2.2` `PerpGuardHook`.
-    Upgradeable,
-    /// The audited `v1.0.0` (tag `0df4208`): a pool guarded by the chain's
-    /// `v1.0.0` `PerpGuardHook`.
-    V1,
-}
-
-impl Era {
-    /// The sqrt prices a swap on this build stops at: Uniswap's own limits
-    /// on the two earlier builds; on `v1.0.0` the maker tick band's edges
-    /// (`MIN_SWAP_SQRT_PRICE`, `MAX_SWAP_SQRT_PRICE`), so a swap cannot
-    /// rest where no band is active.
-    pub fn swap_sqrt_price_limits(self) -> (SqrtPrice, SqrtPrice) {
-        let (min, max) = match self {
-            Self::Legacy | Self::Upgradeable => (MIN_SWAP_SQRT_PRICE_X96, MAX_SWAP_SQRT_PRICE_X96),
-            Self::V1 => (V1_MIN_SWAP_SQRT_PRICE_X96, V1_MAX_SWAP_SQRT_PRICE_X96),
-        };
-        (SqrtPrice::from_x96(min), SqrtPrice::from_x96(max))
-    }
-
-    /// The highest protocol fee a market of this build can charge: 5% on
-    /// the earlier builds, 1% on `v1.0.0`, whose liquidation close reserve
-    /// adds it to the fees module's `maxSwapFee()`.
-    pub fn max_protocol_fee(self) -> Ratio {
-        let e6 = match self {
-            Self::Legacy | Self::Upgradeable => MAX_PROTOCOL_FEE,
-            Self::V1 => V1_MAX_PROTOCOL_FEE,
-        };
-        Ratio::from_e6(e6).expect("both caps are below 100%")
-    }
-}
-
 /// Perp/pool values fixed at deployment, cached after the first read that
 /// needs one. All are Solidity `immutable`s (or built from them), so no
 /// block pinning is needed and they can never go stale.
