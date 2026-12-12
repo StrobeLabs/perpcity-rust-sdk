@@ -6,12 +6,12 @@
 //! beacon's index series, `(block, timestamp, index)`;
 //! [`market_events`] and [`latest_market_events`] replay a perp's whole
 //! event history — the tape — through the same decoder the live feed
-//! uses ([`crate::events::decode_log`]), position-NFT transfers
+//! uses ([`TapeAddresses::decode`]), ownership changes
 //! included — so [`OwnershipLog`] folds a tape into who held which
-//! position when; [`market_tape`] reads the perp, its beacon and its pool's
-//! liquidity changes in one chain order, which is everything a fold needs
-//! to rebuild the market, and [`Replay`] is that fold, every fold here an
-//! instance of [`Fold`]; and [`token_transfers`] reads an ERC-20's `Transfer` events
+//! position when; [`market_tape`] reads the perp, its beacon, its pool's
+//! liquidity changes and a `v1.0.0` market's withdrawal controller in one
+//! chain order, which is everything a fold over the market needs, every
+//! fold here an instance of [`Fold`]; and [`token_transfers`] reads an ERC-20's `Transfer` events
 //! between address sets (for example, every USDC transfer between a
 //! treasury and its wallets). [`History`] wraps them all with a uniform
 //! block-lag policy and a request width learned once across scans.
@@ -48,9 +48,10 @@
 //! off the endpoint's health record and does not retry it, so a search
 //! can narrow as many times as it needs to.
 //!
-//! The deployed beacons expose no last-update getter (`index()` returns
-//! the value alone), so a beacon's newest `IndexUpdated` log is the only
-//! record of when it last printed: `latest_beacon_prints(.., 1)` reads it.
+//! V1 beacon `index()` returns the observation and its update time.
+//! [`StateAt::beacon_index`](crate::StateAt::beacon_index) reads both at
+//! a pinned block. `latest_beacon_prints(.., 1)` reads the newest
+//! `IndexUpdated` log.
 //!
 //! [`ContractError::LogsRejected`]: crate::errors::ContractError::LogsRejected
 
@@ -76,25 +77,27 @@ pub use fold::{
     Span, Stated, Until, Window,
 };
 pub use recording::{FORMAT, Manifest, Recording, TailCheck};
-pub use replay::{
-    Faults, Gaps, Liquidation, PositionKind, PositionState, Positions, Replay, Settlement,
-    Silences, Start, Unknowns,
-};
+pub use replay::{MarketReplay, ReplayedKind, ReplayedPosition, TakerCheckpoints};
 pub use scan::{ScanStats, get_logs_chunked};
 pub use tape::{
-    ChainPoint, OwnershipLog, PoolLogs, Positioned, Swap, SwapAction, Tape, TapeAddresses,
-    TapeEvent, TapeSlice, Wallets, latest_market_events, market_events, market_tape,
+    BeaconHistory, ChainPoint, OwnershipLog, PoolLogs, Positioned, Swap, SwapAction, Tape,
+    TapeAddresses, TapeEvent, TapeSlice, Wallets, latest_market_events, market_events, market_tape,
 };
 pub use transfers::{TokenTransfer, token_transfers};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use alloy::primitives::Address;
 use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log};
+use tokio::sync::OnceCell;
 
+use crate::client::{
+    ARBITRUM_CHAIN_ID, ARBITRUM_SEPOLIA_CHAIN_ID, ChainDeployments, MarketImmutables,
+};
 use crate::constants::SNAPSHOT_BLOCK_LAG;
-use crate::errors::{ContractError, Result};
+use crate::errors::{ContractError, PerpCityError, Result, ValidationError};
 use crate::math::BlockContext;
 
 /// Window requests a [`History`] handle keeps in flight by default: a
@@ -138,6 +141,8 @@ pub struct History<P> {
     lag: u64,
     in_flight: usize,
     widths: scan::SharedWidths,
+    deployments: OnceCell<ChainDeployments>,
+    markets: Mutex<HashMap<Address, MarketImmutables>>,
 }
 
 impl<P: Provider> History<P> {
@@ -150,7 +155,58 @@ impl<P: Provider> History<P> {
             lag: SNAPSHOT_BLOCK_LAG,
             in_flight: DEFAULT_IN_FLIGHT,
             widths: scan::SharedWidths::new(),
+            deployments: OnceCell::new(),
+            markets: Mutex::default(),
         }
+    }
+
+    /// Use these deployments to verify market registration. A standalone handle uses
+    /// the provider's chain ID to select the Arbitrum One or Arbitrum Sepolia deployment by default.
+    pub fn with_deployments(mut self, deployments: ChainDeployments) -> Self {
+        self.deployments = OnceCell::new_with(Some(deployments));
+        self.markets.get_mut().unwrap().clear();
+        self
+    }
+
+    async fn deployments(&self) -> Result<&ChainDeployments> {
+        self.deployments.get_or_try_init(|| async {
+            let chain_id = self.provider.get_chain_id().await?;
+            match chain_id {
+                ARBITRUM_CHAIN_ID => Ok::<_, PerpCityError>(ChainDeployments::ARBITRUM),
+                ARBITRUM_SEPOLIA_CHAIN_ID => Ok(ChainDeployments::ARBITRUM_SEPOLIA),
+                _ => Err(ValidationError::InvalidConfig {
+                    reason: format!("supply the market deployments for chain {chain_id} with History::with_deployments"),
+                }.into()),
+            }
+        }).await
+    }
+
+    pub(crate) async fn market_registration(
+        &self,
+        perp: Address,
+    ) -> Result<(MarketImmutables, Address)> {
+        if let Some(known) = self.markets.lock().unwrap().get(&perp) {
+            return Ok((*known, perp));
+        }
+        let deployments = *self.deployments().await?;
+        let (market, registered) =
+            MarketImmutables::registration(&self.provider, perp, deployments).await?;
+        if registered == perp && !perp.is_zero() {
+            self.markets.lock().unwrap().insert(perp, market);
+        }
+        Ok((market, registered))
+    }
+
+    pub(crate) async fn registered_market(&self, perp: Address) -> Result<MarketImmutables> {
+        let (market, registered) = self.market_registration(perp).await?;
+        if registered != perp || perp.is_zero() {
+            return Err(ContractError::UnknownBuild {
+                perp,
+                hook: self.deployments().await?.v1_perp_guard_hook,
+            }
+            .into());
+        }
+        Ok(market)
     }
 
     /// The handle with a different lag; `0` reads to the raw head.
@@ -208,6 +264,26 @@ impl<P: Provider> History<P> {
             Some(block) => Ok(block),
             None => self.tip().await,
         }
+    }
+
+    /// A market's configuration logs over `from..=head`, over this handle's
+    /// learned width. See [`scan::configuration_logs`].
+    pub(crate) async fn configuration_logs(
+        &self,
+        filter: &Filter,
+        from: u64,
+        head: u64,
+        initialized: impl Fn(&Log) -> bool,
+    ) -> Result<Vec<Log>> {
+        scan::configuration_logs(
+            &self.provider,
+            filter,
+            from,
+            head,
+            &self.widths,
+            initialized,
+        )
+        .await
     }
 
     /// [`get_logs_chunked`], to `to_block` or the lagged head.
@@ -291,7 +367,10 @@ impl<P: Provider> History<P> {
         from_block: u64,
         to_block: Option<u64>,
     ) -> Result<Tape> {
+        tape::check_perp(perp)?;
         let to = self.resolve(to_block).await?;
+        scan::check_block_range(from_block, to)?;
+        self.registered_market(perp).await?;
         tape::market_events_with(
             &self.provider,
             perp,
@@ -303,14 +382,15 @@ impl<P: Provider> History<P> {
         .await
     }
 
-    /// [`market_tape`], to `to_block` or the lagged head.
+    /// [`market_tape`], to `to_block` or the lagged head. `addresses`
+    /// advances as there; pass the same inventory to the next scan.
     ///
     /// # Errors
     ///
     /// As [`market_tape`].
     pub async fn market_tape(
         &self,
-        addresses: TapeAddresses,
+        addresses: &mut TapeAddresses,
         from_block: u64,
         to_block: Option<u64>,
     ) -> Result<Tape> {
@@ -327,19 +407,20 @@ impl<P: Provider> History<P> {
     }
 
     /// Every market's tape from one scan per filter, to `to_block` or the
-    /// lagged head, keyed by perp: the perps' and beacons' logs by address,
-    /// and with [`PoolLogs::Include`] the pools' by id. A beacon two markets
+    /// lagged head, keyed by perp: the perps', beacons' and controllers'
+    /// logs by address, and with [`PoolLogs::Include`] the pools' by id. A beacon two markets
     /// share prints into both. Every market named is in the map, with an
-    /// empty tape when it had no events.
+    /// empty tape when it had no events. Each inventory advances as
+    /// [`market_tape`]'s does, and only when every market's scan succeeds.
     ///
     /// # Errors
     ///
     /// As [`market_tape`]; markets on two pool managers are
-    /// [`ValidationError::InvalidConfig`](crate::errors::ValidationError::InvalidConfig),
+    /// [`ValidationError::InvalidConfig`],
     /// since one pool filter names one.
     pub async fn markets_tape(
         &self,
-        markets: &[TapeAddresses],
+        markets: &mut [TapeAddresses],
         from_block: u64,
         to_block: Option<u64>,
         pool: PoolLogs,
@@ -369,7 +450,13 @@ impl<P: Provider> History<P> {
         to_block: Option<u64>,
         limit: usize,
     ) -> Result<Tape> {
+        tape::check_perp(perp)?;
         let to = self.resolve(to_block).await?;
+        scan::check_block_range(from_block, to)?;
+        if limit == 0 {
+            return Ok(Tape::default());
+        }
+        self.registered_market(perp).await?;
         tape::latest_market_events_with(&self.provider, perp, from_block, to, limit, &self.widths)
             .await
     }

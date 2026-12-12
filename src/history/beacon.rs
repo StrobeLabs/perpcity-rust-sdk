@@ -6,7 +6,7 @@ use alloy::rpc::types::{Filter, Log};
 use alloy::sol_types::SolEvent;
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::IBeacon;
+use crate::contracts::v1::IBeacon;
 use crate::errors::{Result, ValidationError};
 use crate::events::decode_raw;
 use crate::units::Price;

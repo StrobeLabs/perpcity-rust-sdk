@@ -19,15 +19,21 @@ use alloy::providers::Provider;
 use alloy::rpc::types::Log;
 use serde::{Deserialize, Serialize};
 
-use crate::client::Era;
 use crate::errors::{ContractError, Result, ValidationError};
-use crate::events::{decode_log, is_v1_only};
 
 use super::History;
 use super::tape::{Tape, TapeAddresses, TapeEvent, market_logs_with, stamp_timestamps};
 
-/// The recording format this crate writes and reads.
-pub const FORMAT: u32 = 1;
+/// The recording format this crate writes and reads: a `v1.0.0` market's
+/// logs under a manifest that names its withdrawal controller. A manifest
+/// of any other format is refused.
+pub const FORMAT: u32 = 2;
+
+/// The one field every format's manifest has.
+#[derive(Deserialize)]
+struct Versioned {
+    format: u32,
+}
 
 /// What a recording is, stated beside its logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +42,7 @@ pub struct Manifest {
     pub format: u32,
     /// The chain the logs were read from.
     pub chain_id: u64,
-    /// The market's three addresses.
+    /// The market's addresses.
     pub addresses: TapeAddresses,
     /// First block scanned, inclusive.
     pub from_block: u64,
@@ -105,14 +111,14 @@ impl<P: Provider> History<P> {
     /// id reads.
     pub async fn record(
         &self,
-        addresses: TapeAddresses,
+        mut addresses: TapeAddresses,
         from_block: u64,
         to_block: Option<u64>,
     ) -> Result<Recording> {
         let to = self.resolve(to_block).await?;
         let mut logs = market_logs_with(
             &self.provider,
-            addresses,
+            &mut addresses,
             from_block,
             to,
             &self.widths,
@@ -124,7 +130,10 @@ impl<P: Provider> History<P> {
             async { self.provider.get_chain_id().await.map_err(Into::into) },
             self.header_hash(to),
         )?;
-        let undecodable = logs.iter().filter(|log| decode_log(log).is_err()).count() as u64;
+        let undecodable = logs
+            .iter()
+            .filter(|log| addresses.decode(log).is_err())
+            .count() as u64;
         let logs_hash = keccak256(lines_of(&logs)?);
         Ok(Recording {
             manifest: Manifest {
@@ -169,30 +178,21 @@ impl Recording {
         &self.logs
     }
 
-    /// The tape: every log decoded with this crate's decoder, stamped from
-    /// the timestamp the recording carries. A log of another vocabulary is
-    /// skipped; one of this vocabulary that will not decode is an error,
-    /// since a recording is read offline and has no node to count against.
+    /// The tape: every log decoded as the manifest's market reads it
+    /// ([`TapeAddresses::decode`]), stamped from the timestamp the
+    /// recording carries. A log of another vocabulary is skipped; one of
+    /// this vocabulary that will not decode is an error, since a recording
+    /// is read offline and has no node to count against.
     ///
     /// # Errors
     ///
-    /// [`ContractError::UnsupportedEra`] for a `v1.0.0` event no earlier
-    /// build emits, which the decoder does not know yet, so the tape would
-    /// miss it with no gap;
     /// [`ValidationError::DecodeFailed`] for a log this vocabulary names
     /// and cannot read, or one with no timestamp;
     /// [`ValidationError::InvalidTape`] for logs out of chain order.
     pub fn tape(&self) -> Result<Tape> {
         let mut rows = Vec::with_capacity(self.logs.len());
         for log in &self.logs {
-            if is_v1_only(log) {
-                return Err(ContractError::UnsupportedEra {
-                    era: Era::V1,
-                    operation: "recording_tape",
-                }
-                .into());
-            }
-            let Some(event) = decode_log(log)? else {
+            let Some(event) = self.manifest.addresses.decode(log)? else {
                 continue;
             };
             let timestamp = log
@@ -234,16 +234,15 @@ impl Recording {
     /// the manifest's: a log reordered, substituted or lost, or a manifest
     /// and a log file from two different recordings.
     pub fn read(dir: &Path) -> Result<Self> {
-        let manifest: Manifest = serde_json::from_str(&fs::read_to_string(dir.join(MANIFEST))?)?;
-        if manifest.format != FORMAT {
+        let manifest = fs::read_to_string(dir.join(MANIFEST))?;
+        let Versioned { format } = serde_json::from_str(&manifest)?;
+        if format != FORMAT {
             return Err(ValidationError::DecodeFailed {
-                context: format!(
-                    "recording format {} is not this crate's {FORMAT}",
-                    manifest.format
-                ),
+                context: format!("recording format {format} is not this crate's {FORMAT}"),
             }
             .into());
         }
+        let manifest: Manifest = serde_json::from_str(&manifest)?;
         let bytes = fs::read(dir.join(LOGS))?;
         let hash = keccak256(&bytes);
         if hash != manifest.logs_hash {
@@ -280,10 +279,11 @@ impl Recording {
         let from = to
             .saturating_sub(blocks.saturating_sub(1))
             .max(self.manifest.from_block);
+        let mut addresses = self.manifest.addresses.clone();
         let (mut rescanned, hash) = tokio::try_join!(
             market_logs_with(
                 &history.provider,
-                self.manifest.addresses,
+                &mut addresses,
                 from,
                 to,
                 &history.widths,

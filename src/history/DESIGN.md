@@ -2,7 +2,8 @@
 
 Up: the [root](../../DESIGN.md). Down: [history/tape](tape/DESIGN.md),
 a market's record; [history/fold](fold/DESIGN.md), the algebra over it;
-[history/replay](replay/DESIGN.md), the market rebuilt. Sideways:
+[history/replay](replay/DESIGN.md), the market rebuilt from it.
+Sideways:
 [`events`](../events/DESIGN.md) for the vocabulary the tape speaks;
 `feeds` for the present tense of the same; `transport` for the endpoint
 the scans go through.
@@ -15,13 +16,13 @@ that caps how much it will return per request. It turns those logs into
 the tape, a market's event history in chain order; the beacon's print
 series; the token transfers between address sets; and the folds over
 them that answer questions the chain itself cannot: who held a position
-when, what a market's figures were, and what they are now.
+when, and what a market's figures were.
 
 It is the state half's counterpart: `client` reads what the chain holds
 at a block, `history` reads what it emitted across blocks. Research is
 built on this module; it is where a market's economics, its custody and
 its series come from. This node is the aerial view, how the layers fit;
-the three below it each own a layer.
+the two below it each own a layer.
 
 ## What matters
 
@@ -30,7 +31,9 @@ the three below it each own a layer.
 rejection differently, and moves the cap with the density of the range.
 A scan that hard-codes a chunk size is wrong on some provider on some
 day. So the scan learns: it halves on rejection, doubles on acceptance,
-narrows in on the limit, and re-learns when a dense stretch moves it.
+narrows in on the limit, and re-learns when a dense stretch moves it. A
+server timeout narrows as a rejection does; a rate limit does not, since
+a narrower request only spends more of the limit.
 The learned width is kept on the handle so a process that scans
 repeatedly pays the search once.
 
@@ -76,10 +79,10 @@ Two pictures: how the record is read, and what is computed over it.
                                  transport · events          the endpoint, the decoder
 
    computing
-               tape ──── rows ────► fold ──── the algebra ────► replay
-               TapeEvent in          Fold · Sequenced             nine folds, the reads' types,
-               chain order           the shapes · Series          gaps counted; catch_up scans
-                                     Arrivals · Reading           the tail through the handle
+               tape ──── rows ────► fold ──── the algebra ────► custody, the lenses,
+               TapeEvent in          Fold · Sequenced             the strategy layer's folds
+               chain order           the shapes · Series
+                                     Arrivals · Reading
 ```
 
 The scan is a search for the provider's limit, run while doing the work.
@@ -91,21 +94,21 @@ to stop early, so it sends one request at a time from the top and stops
 the moment the caller has enough.
 
 Over the scan sit the readers. Each is the same shape, a range, a filter,
-the decoder, chain order. The **tape** is one market's logs from its three
+the decoder, chain order. The **tape** is one market's logs from its
 addresses, merged on chain point; it has its own node,
 [history/tape](tape/DESIGN.md). The **prints** are one beacon's
 `IndexUpdated` logs as an index series. The **transfers** are one token's
 `Transfer` logs between address sets. A **recording** is the tape's raw
 logs kept on disk under a manifest, so a decoder fixed later reruns over
-them and a market the cutover retires stays readable.
+them.
 
 Over the tape sit the folds. The contract, the chain-order guard, the
 shapes a fold's state takes and the series it keeps its history in are
-[history/fold](fold/DESIGN.md). The market rebuilt from its events in the
-types the pinned reads return, so the two compare with `==`, is
-[history/replay](replay/DESIGN.md). Research's economics and
-reconciliation are further folds over the same tape, and they live above
-this crate because they apply a perspective.
+[history/fold](fold/DESIGN.md). Research's economics and reconciliation
+are further folds over the same tape, and they live above this crate
+because they apply a perspective. Beside the folds sits the replay,
+[history/replay](replay/DESIGN.md): the market's stored state rebuilt
+from the tape in order, to compare with what the pinned reads return.
 
 `History` is the handle that owns the learned width, the block lag, the
 in-flight bound and the telemetry, so that a long-lived scanner meters
@@ -116,17 +119,16 @@ state.
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`History`](mod.rs#L136) | the scanning handle over a provider: learned width across scans; a block lag; bounded in-flight windows; cumulative stats. `market_tape` walks three addresses at once and `markets_tape` many markets' in one scan per filter; `record` keeps the walk as raw logs; `block` reads one header | [`History::new`](mod.rs#L147) over any provider; [`ChainReader::history`](../client/DESIGN.md), so a reader's scans share one width | [`Recording::check_tail`](recording.rs#L274); `Replay::catch_up`, which scans and stands at the block it read to; otherwise the rows the nodes below fold. The strategy layer's research sources share one per run. |
-| [`IndexPrint`](beacon.rs#L20) | one beacon update: index, chain point and timestamp. The index is a [`Price`](../units/DESIGN.md), the same type the live `IndexUpdated` carries, so a fold over an index series cannot tell which tense produced its samples; `index_f64` is the lossy view and the field was `index_x96` when it was a bare word | [`History::beacon_prints`](mod.rs#L241) and [`History::latest_beacon_prints`](mod.rs#L264) | nothing in the crate. The strategy layer's index series and estimator bootstrap; it keeps the chain point so a print can be joined to the fills after it. |
-| [`TokenTransfer`](transfers.rs#L18) | one ERC-20 transfer between the address sets asked for; the sets are topic filters, not post-filters | [`History::token_transfers`](mod.rs#L382) | nothing in the crate. The strategy layer's fleet derivation and treasury ledger. |
-| [`FakeNode`](test_support/mod.rs#L73), [`Mode`](test_support/mod.rs#L34) | an in-memory node that serves `eth_getLogs` under a chosen cap and answers as a provider would: accept, decline a too-wide range, or fail; behind the `test-utils` feature, beside the rows a fixture tape is built from and `assert_combine_law`, the fold law as a checker | [`FakeNode::new`](test_support/mod.rs#L86) from a set of logs and a span cap | every scan test in the crate, through the provider it hands out. The strategy layer's research tests scan against it too, which is why it is a feature and not a test module. |
-| [`Recording`](recording.rs#L68), [`Manifest`](recording.rs#L34) | a market's raw logs over a range, each with its block's timestamp, under a manifest naming the chain, the three addresses, the range, the last block's hash, the recording crate's version and the undecodable count. Logs and never decoded rows, so a decoder fixed later reruns over them; a file short of a log is refused, not read as a shorter tape | [`History::record`](recording.rs#L106) over the handle; [`Recording::read`](recording.rs#L236) from a directory `Recording::write` made | [`Recording::tape`](recording.rs#L185), the decoded rows, with no node; [`Recording::check_tail`](recording.rs#L274). The strategy layer's forensic store: the markets a cutover retires are readable only from these. |
-| [`TailCheck`](recording.rs#L76) | whether a recording's end still stands on the chain: the header at its last block has the manifest's hash, and a fresh scan of the last blocks returns the recorded logs. A reorg past the end or a node that served a short range fails one or both | [`Recording::check_tail`](recording.rs#L274) against a handle | nothing in the crate. The strategy layer's recording audit, which refuses to trust a file whose check fails. |
-| [`ScanStats`](scan.rs#L241) | what a scan cost: requests, rejections, narrowings, the learned width; the number a collector meters. It also counts `undecodable`, logs of this vocabulary that would not decode, which the scan skips rather than dying over. A non-zero count is how a caller learns the tape it holds is short | [`History::stats`](mod.rs#L172) | nothing in the crate. The strategy layer's collector, and the benchmark suite, which asserts a scan's request count. |
+| [`History`](mod.rs#L139) | Scans share a provider, learned request width, lag and concurrency limit. Address-only scans verify guard registration before decoding. A tape scan advances the caller's inventory through its last block. | [`History::new`](mod.rs#L152) over a provider, [`History::with_deployments`](mod.rs#L165) for custom deployments, or [`ChainReader::history`](../client/DESIGN.md) to reuse the chain reader’s caches. | [`Recording::check_tail`](recording.rs#L273) verifies a captured range. The chain reader's configuration scans share its learned width. Researchers read ordered rows and cumulative scan statistics. |
+| [`IndexPrint`](beacon.rs#L20) | one beacon update: index, chain point and timestamp. The index is a [`Price`](../units/DESIGN.md), the same type the live `IndexUpdated` carries, so a fold over an index series cannot tell which tense produced its samples; `index_f64` is the lossy view and the field was `index_x96` when it was a bare word | [`History::beacon_prints`](mod.rs#L297) and [`History::latest_beacon_prints`](mod.rs#L320) | nothing in the crate. The strategy layer's index series and estimator bootstrap; it keeps the chain point so a print can be joined to the fills after it. |
+| [`TokenTransfer`](transfers.rs#L18) | one ERC-20 transfer between the address sets asked for; the sets are topic filters, not post-filters | [`History::token_transfers`](mod.rs#L447) | nothing in the crate. The strategy layer's fleet derivation and treasury ledger. |
+| [`FakeNode`](test_support/mod.rs#L76), [`Mode`](test_support/mod.rs#L37) | An in-memory provider serves fixture logs, limits the range or result count, and can simulate RPC failures. | [`FakeNode::new`](test_support/mod.rs#L90) accepts logs and a span limit. [`FakeNode::with_registered_market`](test_support/mod.rs#L104) configures the pool key and guard registration for a market. | Scan tests exercise filtering, backoff and admission through this provider. The `test-utils` feature exposes it to downstream tests. |
+| [`Recording`](recording.rs#L74), [`Manifest`](recording.rs#L40) | a market's raw logs over a range, each with its block's timestamp, under a manifest naming the chain, the market's addresses, beacon history and controller start points, the range, the last block's hash, the recording crate's version and the undecodable count. Logs and never decoded rows, so a decoder fixed later reruns over them; a file short of a log is refused, not read as a shorter tape | [`History::record`](recording.rs#L112) over the handle; [`Recording::read`](recording.rs#L236) from a directory `Recording::write` made | [`Recording::tape`](recording.rs#L192), the decoded rows, with no node; [`Recording::check_tail`](recording.rs#L273). The strategy layer's forensic store. |
+| [`TailCheck`](recording.rs#L82) | whether a recording's end still stands on the chain: the header at its last block has the manifest's hash, and a fresh scan of the last blocks returns the recorded logs. A reorg past the end or a node that served a short range fails one or both | [`Recording::check_tail`](recording.rs#L273) against a handle | nothing in the crate. The strategy layer's recording audit, which refuses to trust a file whose check fails. |
+| [`ScanStats`](scan.rs#L265) | what a scan cost: requests, rejections, narrowings, the learned width; the number a collector meters. It also counts `undecodable`, logs of this vocabulary that would not decode, which the scan skips rather than dying over. A non-zero count is how a caller learns the tape it holds is short | [`History::stats`](mod.rs#L228) | nothing in the crate. The strategy layer's collector, and the benchmark suite, which asserts a scan's request count. |
 
-The row, the three addresses and custody are in the tape's node; the
-contract, the guard, the shapes and the series in the fold's; the replay
-and its gaps in the replay's.
+The row, the market's addresses and custody are in the tape's node; the
+contract, the guard, the shapes and the series in the fold's.
 
 ## Efficiency
 
@@ -161,10 +163,9 @@ deliberately off the trading path.
   (windows, JSON, decode into rows) runs at about 750,000 logs a second,
   the decoder alone at 31 million a second serially and 170 million
   across twelve cores, and a one-`match` fold at 84 million rows a
-  second. So of a replay's time against a real provider, essentially all
+  second. So of a tape's time against a real provider, essentially all
   of it is the provider; the decode and the fold together are
-  milliseconds per hundred thousand events. The fold's own figures are
-  in the replay's node.
+  milliseconds per hundred thousand events.
 
 A research process builds its own transport for scans so that a slow
 or refused log request cannot open the circuit breaker a trading loop
@@ -192,12 +193,16 @@ depends on. That separation is a cost rule, not a convenience.
   same walk.
 - Down to [history/fold](fold/DESIGN.md): nothing directly. The handle
   produces rows and never sees a fold.
-- Down to [history/replay](replay/DESIGN.md): `Replay::catch_up` scans
-  the tail through the handle and the market's addresses.
+- Down to [history/replay](replay/DESIGN.md): nothing directly. A tape
+  read from the market's first block is what it is fed.
 - Out to the strategy layer: research sources, a market's tape, a walk
   over a wallet set's transfers, an index series, are scans through a
   `History` handle; an estimator bootstraps from `beacon_prints`; a
   treasury ledger reads `token_transfers`.
+
+Format 2 recordings persist raw log addresses. Earlier manifests can omit
+beacon history or controller inventories and still decode captured logs.
+Recovering omitted prints or claims requires recording the range again.
 
 ## Terminology
 
@@ -218,6 +223,9 @@ fold's words, the law, the shapes and the series, are the fold node's.
 
 ## Accepted structure
 
+- **One registration cache per provider handle.** A chain reader's markets and
+  its address-only history scans share the handle's cache. The guard writes
+  each pool once. A missing or mismatched entry is checked again on later use.
 - **The free functions and the handle offer the same reads.** The handle
   adds memory, concurrency and telemetry, and a caller that scans once may
   not need them; a reader is written once and the handle wraps it with a

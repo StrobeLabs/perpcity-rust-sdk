@@ -7,9 +7,11 @@ past; `contracts` holds the ABI shapes decoded here.
 ## Purpose
 
 This module is the one place the chain's logs become the market's
-language. It defines `MarketEvent`, every event a `Perp`, its pool, its
-position NFT or its beacon emits, in the units a human reasons in, and
-`decode_log`, the one decoder that produces it. Everything above that
+language. It defines `MarketEvent`, every event a market, its pool, its
+beacon or its withdrawal controller emits, each quantity in its unit's
+type. A market's own logs and its controller's are a
+[`V1Event`](v1/DESIGN.md), every event of the two ABIs; the beacon's
+print and the pool's three complete its record. Everything above that
 consumes events, the live cache, the tape folds, the economics, the
 series, speaks this vocabulary and only this vocabulary.
 
@@ -26,17 +28,11 @@ stream and on a stored tape. That holds only if both produce identical
 values from identical logs, which holds only if there is one decoder. The
 feed and the history never interpret a log themselves.
 
-**A served era's logs stay decodable.** Calls target the deployed
-contracts, but a scan from a market's deploy block will meet every event
-shape that market ever emitted, and a scan over many markets meets both
-live builds. So the decoder knows every shape of every era it serves, and
-a shape that lacks a field its sibling carries decodes to the same variant
-with that field defaulted: `v0.2.2`'s `TakerClosed` has no liquidation
-tails, so it reads as a voluntary close and the `TakerLiquidated` after
-it says otherwise. Which eras are served is the root's rule: the audited
-builds for the crate's life, the beta builds before them only while live,
-so the tailed and untailed shapes here are deleted at the cutover rather
-than kept.
+**A market's logs stay decodable.** Calls target the deployed contracts,
+but a scan from a market's deploy block meets every event shape that
+market ever emitted. So the decoder knows every event of the build's two
+ABIs, by an exhaustive match over the binding's event interface, and a
+later build's shapes are added beside these and none removed.
 
 **The vocabulary is exact, and the human view is a method.** A consumer
 used to read `swap.usd_delta` as dollars because the decoder had already
@@ -62,12 +58,14 @@ skips it. A log that *is* this vocabulary's and will not decode is an
 error naming the field or the signature, because a gap in a tape is
 worse than a failure and the two were one `None` until #146.
 
-The one log that needs both answers is the ERC-721 `Transfer`, whose
-topic0 ERC-20 shares, so the topic alone does not say whose event it is.
-The arity does: two indexed fields and three topics is the ERC-20 shape
-and someone else's token moving, `None`; three indexed fields and four
-is this market's position NFT, and anything else at that topic claims to
-be ours, so a failure to read it is a gap.
+**Who emitted a log is part of what it is.** A topic names an event only
+within an ABI, so a perp's or a controller's event is a market's only
+from that market's own perp or controller. The tape and the feed decode
+by emitter, and a log from any other address is read as the beacon's or
+the pool's or not at all. A receipt's payouts take the controller's route
+only from the controller the caller bound, and a transfer only from its
+USDC. `decode_log` reads a bare log
+by its topic alone, for a caller that holds no addresses.
 
 ## The mental model
 
@@ -76,11 +74,12 @@ small number of kinds.
 
 **Position events** say what happened to one position: opened, adjusted,
 closed, converted, liquidated, backstopped, for makers and takers. A
-taker event carries the swap that caused it, a `SwapInfo`: the two
-deltas, the price the pool ended at, and the four fee legs exactly. A
-maker event carries the settle the touch performed, a `MakerSettle`:
-funding, the two utilization legs, LP fees. Events name a position id
-and never a wallet; who held the position is a fold of transfers.
+taker event carries the swap that caused it, a `V1Swap`: the two deltas,
+the price the pool ended at, and the fee legs exactly. An event that
+settles a position carries the row it left. Every one names the position
+id; most name its owner too, but a liquidation names its fee recipient
+and a backstop names the incoming holder in `pos_recipient`. The custody
+timeline identifies the prior holder at the trade.
 
 **Market events** say what the market's state became: capacity, open
 interest, rates and EMAs at a touch, the cumulatives, ticks crossed or
@@ -89,20 +88,18 @@ reconstructs the market's live state without a read: the pool price from
 the last swap, the index from the beacon, funding and the EMAs from the
 last touch, open interest and capacity from their updates.
 
-**Events from outside the Perp** belong to the market anyway: the
-PoolManager's `ModifyLiquidity`, since a maker's liquidity change is
-logged by the pool with the position id as its salt; its `Initialize` and
-`Swap`, as `PoolInitialized` and `PoolSwapped`, since they state the
-pool's exact price and tick, which a liquidity change moves its amounts
-at; and the position NFT's `Transfer`, since custody is the only way to
-attribute a position to an address.
+**Events from outside the Perp** belong to the market anyway: its
+withdrawal controller's, since a payout is spread over the market's
+events and the controller's; the PoolManager's `ModifyLiquidity`, since a
+maker's liquidity change is logged by the pool with the position id as
+its salt; and its `Initialize` and `Swap`, as `PoolInitialized` and
+`PoolSwapped`, since they state the pool's exact price and tick, which a
+liquidity change moves its amounts at.
 
 **Governance events** say which rules were in force. A market prices,
 funds, fees and bounds by six modules governance can swap, and each swap
 is one `ModuleSet` naming the module. A consumer that rebuilds the market
-from its events reads these to know whose fair price it was marking at;
-the other admin events (timelock, name, symbol) say nothing about the
-market's economics and stay `None`.
+from its events reads these to know whose fair price it was marking at.
 
 A `MarketEvent` does not carry where it happened. Its market is the
 address that emitted it, and its chain position is the log's block and
@@ -119,8 +116,8 @@ already knows which subscription delivered it.
             └──────────────────┐         ┌────────────────┘
                                ▼         ▼
                           ┌───────────────────┐
-                          │    decode_log     │   one function
-                          │  every era's ABI  │   not ours → None
+                          │  TapeAddresses::  │   one function
+                          │      decode       │   not ours → None
                           └─────────┬─────────┘   ours, unreadable → error
                                     ▼
                           ┌───────────────────┐
@@ -151,12 +148,9 @@ transport, only against the vocabulary.
 
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
-| [`MarketEvent`](../events.rs#L203) | one event, either tense: the same value from the same log, however delivered. Every quantity is its unit's type holding the contract's own integer: a pool's exact price a [`SqrtPrice`](../units/DESIGN.md), a long/short pair one [`PerSide`](../units/DESIGN.md). A module swap is `ModuleSet` with a [`ModuleKind`](../events.rs#L407); the pool's creation and swaps are `PoolInitialized` and `PoolSwapped` | [`decode_log`](../events.rs#L482), the one decoder, every served era's shape; live by [`MarketFeed::next`](../feeds/DESIGN.md) | [`TapeEvent`](../history/tape/DESIGN.md), which stamps it with its chain point; `PerpClient`'s trades, which report a swap from its receipt's logs. The strategy layer's live cache and folds match on it. |
-| [`SwapInfo`](../events.rs#L85) | a taker swap's outcome: the four fee legs sum to the total; deltas are the swap's, signed as V4 signs them, and every field now carries its unit — the deltas as [`PerpDelta`](../units/DESIGN.md) and [`UsdcDelta`](../units/DESIGN.md), the four shares as [`UsdcAtoms`](../units/DESIGN.md), the total as a `UsdcDelta` because the contract's `totalFeeAmt` is signed while its shares are not. The price is spelled `pool_price` and typed [`Price`](../units/DESIGN.md), and the rename is the substance: it is the pool's price, not the one the contract marks at, so a basis taken against it is not the basis a liquidation uses | the decoder, inside `TakerOpened`, `TakerAdjusted` and `TakerClosed` | the taker trades' results, which report the realised deltas; the strategy layer's economics, which attribute each fee leg exactly rather than by a ratio on an aggregate. |
-| [`MakerSettle`](../events.rs#L173) | what a touch credited a maker: the settle the chain performed, not a preview. `funding` is a [`UsdcDelta`](../units/DESIGN.md) positive when the position **pays** — the same direction as the equity preview's `funding_owed` — so it is subtracted from the earnings rather than added, which is why the type's own doc no longer claims a settle's parts all point one way; the utilization fees are a [`PerSide`](../units/DESIGN.md) of [`UsdcAtoms`](../units/DESIGN.md), as the preview's are | the decoder, inside the maker events | nothing in the crate. The strategy layer's maker income folds; the settle preview in `math` is checked against these. |
-| [`ModuleKind`](../events.rs#L407) | which of the six modules a `ModuleSet` names: beacon, fees, funding, margin ratios, price impact, pricing. Exhaustive, so a seventh module is a compile error in every consumer rather than an unnamed address | the decoder, from the six `Set*Module` topics, each locked in the ABI test | nothing in the crate. A fold that rebuilds a market's state keeps the six current addresses and derives the rules in force from them. |
-| [`V1Cumulatives`](../events.rs#L136) | The eight v1 accrual words retain their units, including signed Q192 funding per square root price. | [`StateAt::v1_cumulatives`](../client/DESIGN.md) | Consumers compare checkpoints in the v1 units. |
-| [`CumulativesInfo`](../events.rs#L191) | the market's accumulators at an accrual, verbatim: a [`Funding`](../events.rs#L413), a [`FundingPerSqrtPrice`](../units/DESIGN.md), and the utilization payments and earnings each a [`PerSide`](../units/DESIGN.md) of [`Earnings`](../units/DESIGN.md), rather than the six bare words they used to be, so the encoding is the type's and what a reader must do with a level — take the growth since a checkpoint — is the type's too | the decoder, inside `CumulativesAccrued` | nothing in the crate. The strategy layer's reconciliation of accruals against settles, which subtracts its own checkpoint through `since`. |
+| [`MarketEvent`](../events.rs#L117) | one event, either tense: the same value from the same log, however delivered. A market's own and its controller's are `V1`; the beacon's print is `IndexUpdated`; the pool's creation, swaps and liquidity changes are `PoolInitialized`, `PoolSwapped` and `ModifyLiquidity`, a pool's exact price a [`SqrtPrice`](../units/DESIGN.md) | [`decode_log`](../events.rs#L195), by topic alone; [`TapeAddresses::decode`](../history/tape/DESIGN.md), by emitter, for the tape and the feed; live by [`MarketFeed::next`](../feeds/DESIGN.md) | [`TapeEvent`](../history/tape/DESIGN.md), which stamps it with its chain point. The strategy layer's live cache and folds match on it. |
+| [`ModuleKind`](../events.rs#L161) | which of the six modules a `ModuleSet` names: beacon, fees, funding, margin ratios, price impact, pricing. Exhaustive, so a seventh module is a compile error in every consumer rather than an unnamed address | the decoder, from the six `Set*Module` events | nothing in the crate. A fold that rebuilds a market's state keeps the six current addresses and derives the rules in force from them. |
+| [`V1Cumulatives`](../events.rs#L73) | The eight accrual words retain their units, including signed Q192 funding per square root price. | [`StateAt::cumulatives`](../client/DESIGN.md); the decoder, inside `CumulativesAccrued` | Consumers compare checkpoints in these units. |
 
 The enum is exhaustive on purpose. A new event on the contract is a new
 variant, and every `match` over the vocabulary that did not use a
@@ -166,11 +160,10 @@ one kind may.
 
 ## Edges
 
-- From the [root](../../DESIGN.md): the era rule and the unit boundary.
-- From `contracts`: the ABI shapes, `Perp` for the events both live
-  builds share, `PerpDeployedEvents` for build `58b42b7`'s tailed maker
-  closes and `PerpV022` for `v0.2.2`'s untailed taker close, locked by
-  the ABI tests. The decoder is the only consumer of the event bindings.
+- From the [root](../../DESIGN.md): the one build and the unit boundary.
+- From `contracts`: the ABI shapes, `v1`'s `Perp`, `WithdrawalController`
+  and `IBeacon` and the PoolManager's, locked by the ABI tests. The
+  decoder is the only consumer of the event bindings.
 - To `feeds`: the live stream hands every log here and forwards what
   comes back. It filters by address and topic; it does not interpret.
 - To [`history`](../history/DESIGN.md): the scan hands every log here
@@ -187,28 +180,22 @@ one kind may.
 - **Position event**: about one position id. **Market event**: about the
   market's state. **Touch**: the event of an accrual,
   `RatesAndEmasRefreshed`.
-- **Swap**: a taker's trade against the pool, `SwapInfo`. **Settle**: what
-  a touch credited a maker, `MakerSettle`.
+- **Swap**: a taker's trade against the pool, `V1Swap`.
 - **Fee legs**: the LP, protocol, creator and insurance shares of a swap's
   fee, carried exactly.
-- **Era**: a contract version's event shapes; the decoder knows every era
-  it serves, which the root's rule names.
+- **Emitter**: the address a log came from, which says whose ABI its
+  topic is read in.
 - **Unknown**: a log that is not the market's vocabulary; skipped, never
   guessed.
 
-See [v1 trade receipts](receipt/DESIGN.md) for decoding mined trades.
+See [trade receipts](receipt/DESIGN.md) for decoding mined trades.
 
 ## Debts
 
-- **The `v1.0.0` events are recognised, not decoded.** `is_v1_only` names
-  the 29 `v1.0.0` topics no earlier build emits, and a tape scan or a
-  recording's tape refuses one with `ContractError::UnsupportedEra` rather than skip it; their
-  `MarketEvent` arms come with the full `v1.0.0` vocabulary (2b-9).
-- **Maker events carry no price and no amounts.** What a band moved is on
-  the tape only through the pool's own events: each liquidity change
-  priced at the exact price and tick the last `PoolSwapped` stated, which
-  is what a maker converted to a taker is left holding. The next contract
-  era's events carry it on the perp's own.
+- **`decode_log` does not check the emitter.** A perp's or a
+  controller's topic from any address decodes as that event, so a caller
+  holding a bare log must know where it came from. The tape and the feed
+  decode through `TapeAddresses::decode`, which does.
 - **The path `feeds::events` still re-exports this module** from before it
   moved to the crate root. It should go once downstream imports from the
   new path.

@@ -1,5 +1,4 @@
-//! The market's cumulative accumulators, and the one crossing between two
-//! of them.
+//! The market's cumulative accumulators.
 //!
 //! Each of these is a word the contract only ever adds to. A position never
 //! reads the level; it reads the growth since its own checkpoint, and the
@@ -14,40 +13,25 @@
 //! ordered accumulators and a plain value on the modular one, so the rule
 //! is not a comment a later reader can miss.
 //!
-//! The earlier builds' four are Q96 but for [`FeeGrowth`], which is Q128
-//! because Uniswap stores it so. `v1.0.0` adds two:
-//! [`FundingPerSqrtPriceX192`], its finer funding-per-sqrt-price word, and
-//! [`FundingCorrection`], Q128.
+//! Each names its scale: Q96 but for [`FeeGrowth`] and
+//! [`FundingCorrection`], which are Q128, and
+//! [`FundingPerSqrtPriceX192`], the finer funding-per-sqrt-price word.
 
 use alloy::primitives::{I256, U256};
 
-use crate::constants::Q96;
 use crate::errors::ValidationError;
 
 use super::accumulator;
-use super::fixed_point::{Rounding, add_i, add_u, s_full_mul_div, sub_i, sub_u};
-use super::price::SqrtPrice;
+use super::fixed_point::{add_i, add_u, sub_i, sub_u};
 
 accumulator! {
     /// Cumulative funding, USDC per perp token.
     ///
     /// The market keeps one of these and every position keeps a checkpoint
     /// of it; what a position owes is its perp delta times the growth
-    /// between the two. A maker's band keeps three more, for the funding
-    /// below it, within it, and within it per unit of sqrt-price exposure.
+    /// between the two. A maker's band keeps one more, for the funding
+    /// below it.
     Funding(I256), from_x96 / x96
-}
-
-accumulator! {
-    /// Cumulative funding per unit of sqrt-price exposure.
-    ///
-    /// The within-band leg of a maker's funding accumulates in this form,
-    /// because a maker's exposure across a band is linear in the square
-    /// root of the price rather than in the price. It is the same quantity
-    /// as [`Funding`] divided by a [`SqrtPrice`], and as a primitive it is
-    /// the same signed Q96 word, which is why it is a type: the two are
-    /// subtracted from their own checkpoints one line apart.
-    FundingPerSqrtPrice(I256), from_x96 / x96
 }
 
 accumulator! {
@@ -60,26 +44,26 @@ accumulator! {
 }
 
 accumulator! {
-    /// Cumulative funding per unit of sqrt-price exposure as `v1.0.0`
-    /// keeps it, at `2^192`.
+    /// Cumulative funding per unit of sqrt-price exposure, at `2^192`.
     ///
-    /// The quantity of [`FundingPerSqrtPrice`] at a finer encoding: the
-    /// two words differ by `2^96`, so one read as the other is wrong by
-    /// that factor, and they are two types.
+    /// The within-band leg of a maker's funding accumulates in this form,
+    /// because a maker's exposure across a band is linear in the square
+    /// root of the price rather than in the price. It is [`Funding`]
+    /// divided by a root price, and both are signed words subtracted from
+    /// their own checkpoints a line apart, which is why it is a type.
     FundingPerSqrtPriceX192(I256), from_x192 / x192
 }
 
 accumulator! {
-    /// `v1.0.0`'s cumulative funding correction per unit of maker
-    /// liquidity, Q128, signed: the funding the inventory leg moved
+    /// Cumulative funding correction per unit of maker liquidity, Q128,
+    /// signed: the funding the inventory leg moved
     /// between makers, which a band nets against its own checkpoint.
     FundingCorrection(I256), from_x128 / x128
 }
 
 accumulator! {
-    /// A fee growth per unit of liquidity, Q128: Uniswap's on the two
-    /// earlier builds, and on `v1.0.0` the market's own LP fee growth,
-    /// which wraps by the same rule.
+    /// A fee growth per unit of liquidity, Q128: the market's own LP fee
+    /// growth, which wraps as Uniswap's does.
     ///
     /// What a maker has earned in the quote token is its liquidity times
     /// the growth of this inside its band. Unlike the others it is modular
@@ -107,50 +91,6 @@ impl Funding {
     /// # Errors
     ///
     /// [`ValidationError::Overflow`] when the sum leaves the word.
-    pub fn advanced_by(self, growth: Self, context: &'static str) -> Result<Self, ValidationError> {
-        Ok(Self(add_i(self.0, growth.0, context)?))
-    }
-
-    /// The same funding per unit of sqrt-price exposure.
-    ///
-    /// One of the two crossings in this module's units: these are both
-    /// signed Q96 words, and using one where the other belongs is wrong by
-    /// a factor of a price's square root.
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::Overflow`] when the intermediate leaves `I256`,
-    /// and the same when `sqrt_price` is zero, which no initialised pool
-    /// has.
-    pub fn per_sqrt_price(
-        self,
-        sqrt_price: SqrtPrice,
-    ) -> Result<FundingPerSqrtPrice, ValidationError> {
-        Ok(FundingPerSqrtPrice::from_x96(s_full_mul_div(
-            self.0,
-            I256::from_raw(Q96),
-            sqrt_price.x96(),
-            Rounding::TowardZero,
-        )?))
-    }
-}
-
-impl FundingPerSqrtPrice {
-    /// The funding accrued since `checkpoint`, per unit of sqrt-price
-    /// exposure.
-    ///
-    /// # Errors
-    ///
-    /// As [`Funding::since`].
-    pub fn since(self, checkpoint: Self, context: &'static str) -> Result<Self, ValidationError> {
-        Ok(Self(sub_i(self.0, checkpoint.0, context)?))
-    }
-
-    /// This cumulative advanced by `growth`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Funding::advanced_by`].
     pub fn advanced_by(self, growth: Self, context: &'static str) -> Result<Self, ValidationError> {
         Ok(Self(add_i(self.0, growth.0, context)?))
     }
@@ -215,25 +155,6 @@ mod tests {
         let wrapped = FeeGrowth::from_x128(small).since(FeeGrowth::from_x128(large));
         assert_eq!(wrapped.x128(), small.wrapping_sub(large));
         assert_eq!(wrapped.x128(), U256::MAX - U256::from(49u64));
-    }
-
-    /// The crossing divides by the root, so at a price of one it is the
-    /// identity and above one it shrinks.
-    #[test]
-    fn funding_crosses_to_the_per_root_form() {
-        let funding = Funding::from_x96(I256::from_raw(Q96));
-        let at_one = funding.per_sqrt_price(SqrtPrice::from_x96(Q96)).unwrap();
-        assert_eq!(at_one.x96(), I256::from_raw(Q96));
-
-        let at_four = funding
-            .per_sqrt_price(SqrtPrice::from_x96(Q96 * U256::from(4u64)))
-            .unwrap();
-        assert_eq!(at_four.x96(), I256::from_raw(Q96 / U256::from(4u64)));
-        assert!(
-            funding
-                .per_sqrt_price(SqrtPrice::from_x96(U256::ZERO))
-                .is_err()
-        );
     }
 
     /// The wire form is the bare word, so a persisted accumulator reads
