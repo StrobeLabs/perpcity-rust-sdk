@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use alloy::primitives::{Address, I256, U256};
+use perpcity_sdk::constants::{V1_MAX_SWAP_SQRT_PRICE_X96, V1_MIN_SWAP_SQRT_PRICE_X96};
 use perpcity_sdk::contracts::v1::{Perp, SwapResult};
 use perpcity_sdk::events::receipt::V1PositionEvent;
 use perpcity_sdk::{
-    BlockContext, Era, LDelta, LUnits, MAX_TOTAL_FEE_SLACK, PerpDelta, PoolSnapshot, QuoteLimit,
-    Ratio, SqrtPrice, TakerFeeRates, TakerQuote, TickLiquidity, UsdcAtoms, UsdcDelta,
+    BlockContext, LDelta, LUnits, MAX_TOTAL_FEE_SLACK, PerpDelta, PoolSnapshot, QuoteLimit, Ratio,
+    SqrtPrice, TakerFeeRates, TakerQuote, TickLiquidity, UsdcAtoms, UsdcDelta,
 };
 use serde_json::Value;
 
@@ -134,7 +135,8 @@ fn swap_fill() {
                 )
             })
             .collect();
-        let (min, max) = Era::V1.swap_sqrt_price_limits();
+        let min = SqrtPrice::from_x96(V1_MIN_SWAP_SQRT_PRICE_X96);
+        let max = SqrtPrice::from_x96(V1_MAX_SWAP_SQRT_PRICE_X96);
         let pool = PoolSnapshot {
             block: BlockContext::default(),
             sqrt_price: SqrtPrice::from_x96(num(&i["sqrt_price_x96"])),
@@ -175,6 +177,11 @@ fn swap_fill() {
             case["id"]
         );
         assert!(quote.fully_filled);
+        if quote.perp_delta.is_negative() {
+            let floor = SqrtPrice::from_x96(num(&e["sqrt_price_after_x96"]));
+            let sell = pool.quote_to_price(floor, Default::default()).unwrap();
+            assert_eq!(sell.perp_delta, quote.perp_delta, "{}", case["id"]);
+        }
     }
 }
 

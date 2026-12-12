@@ -10,7 +10,7 @@
 //! | [`range`] | A maker's geometry: the validated tick range, and the band of liquidity in it, that the maker math is over |
 //! | [`liquidity`] | Liquidity sizing and band token amounts for maker positions |
 //! | [`position`] | Entry price, size, value, leverage, liquidation price |
-//! | [`pricing`] | The pool price, the index, their contract-exact EMAs, and the mark: the deployed fair price |
+//! | [`pricing`] | The pool price, the index, their contract-exact EMAs, and the mark the pricing module makes of them |
 //! | [`swap`] | Local V4 taker swap simulation over a block-pinned pool |
 //!
 //! Two things that look like they belong here do not. Storage-slot
@@ -23,7 +23,7 @@
 
 #![doc = "\n\nThe design of this module: [`src/math/DESIGN.md`](https://github.com/StrobeLabs/perpcity-rust-sdk/blob/main/src/math/DESIGN.md)."]
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::B256;
 use serde::{Deserialize, Serialize};
 
 pub mod capacity;
@@ -36,9 +36,8 @@ pub mod tick;
 
 /// The block a market snapshot's state was read at.
 ///
-/// Shared by [`swap::PoolSnapshot`] and
-/// [`maker_equity::MakerMarketSnapshot`]: every field in a snapshot comes
-/// from this one block, and chain reads derived from the snapshot pin to
+/// Every field in a snapshot such as [`swap::PoolSnapshot`] comes from
+/// this one block, and chain reads derived from the snapshot pin to
 /// [`Self::hash`].
 ///
 /// The client's snapshot loaders pin this block

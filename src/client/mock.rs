@@ -12,6 +12,7 @@
 //! and, through [`Rpc::calls`] and [`Rpc::slots`], which calls and
 //! storage slots it asked for.
 
+use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -20,32 +21,31 @@ use alloy::eips::BlockId;
 use alloy::eips::eip2718::Decodable2718;
 use alloy::hex;
 use alloy::network::Ethereum;
-use alloy::primitives::{Address, B256, Bytes, I256, Signed, U64, U256, Uint, keccak256};
+use alloy::primitives::{Address, B256, Bytes, I256, Signed, U64, U256, Uint, b256, keccak256};
 use alloy::providers::RootProvider;
 use alloy::providers::bindings::IMulticall3 as Multicall;
 use alloy::rpc::client::RpcClient;
 use alloy::rpc::json_rpc::{
     ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
 };
-use alloy::rpc::types::{
-    Block, BlockTransactions, EIP1186AccountProofResponse, EIP1186StorageProof, Header,
-};
+use alloy::rpc::types::{Block, BlockTransactions, Header};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol_types::SolCall;
 use alloy::transports::mock::{Asserter, MockTransport};
 use alloy::transports::{TransportError, TransportFut};
+use futures_util::FutureExt;
 use serde_json::value::RawValue;
 use tower::Service;
 
-use crate::contracts::{
-    Capacity, IMulticall3, Maker, MakerFunding, Modules, OpenInterest, Perp, PoolKey, Position,
-    Rates, SolvencyState, v1,
+use crate::contracts::IMulticall3;
+use crate::contracts::v1::{
+    Capacity, Maker, MakerFunding, Modules, OpenInterest, Perp, PerpGuardHook, PoolKey, Position,
+    Rates, SolvencyState,
 };
 use crate::convert::pack_balance_delta;
 use crate::{HftTransport, TransportConfig};
 
 use super::chain::ChainReader;
-use super::queries::Era;
 use super::{ChainDeployments, PerpClient};
 
 /// The market the mocked client points at.
@@ -64,13 +64,12 @@ pub(super) const PRICE_IMPACT: Address = Address::repeat_byte(0xd1);
 pub(super) const PRICING: Address = Address::repeat_byte(0xd2);
 /// Arbitrum One, so chain-bound paths take the mainnet branch.
 pub(super) const CHAIN_ID: u64 = 42_161;
-/// The mocked chain's `v0.2.2` guard hook, the one [`pool_key_hooked`]
-/// names; a known build only because the mocked deployments list it.
-pub(super) const V022_HOOK: Address = Address::repeat_byte(0x0a);
-/// The mocked chain's `v1.0.0` guard hook.
+/// The mocked chain's `v1.0.0` guard hook, the one [`pool_key`] names.
 pub(super) const V1_HOOK: Address = Address::repeat_byte(0x0b);
-/// The pool id [`Rpc::immutables`] answers.
-pub(super) const POOL_ID: B256 = B256::repeat_byte(0x99);
+/// The pool id of the key [`Rpc::immutables`] answers, `pool_key(30)`:
+/// the hash of its encoding, as the contract derives it.
+pub(super) const POOL_ID: B256 =
+    b256!("69534620552086fedcbb6978dcbc01789f14bec8432caa520cc430a85e4dca27");
 /// A stand-in, in a queued answer, for the hash of the last transaction
 /// sent with `eth_sendRawTransaction`, which a test cannot know before
 /// the code under test signs it.
@@ -194,7 +193,14 @@ impl Service<RequestPacket> for Recorder {
                 self.call_gas.lock().unwrap().push(gas);
             }
         }
-        let answer = self.mock.call(req);
+        // Assign scripted replies when a request arrives. Alloy polls a batch's
+        // response on a later turn, after concurrent single calls can arrive.
+        let response = self
+            .mock
+            .call(req)
+            .now_or_never()
+            .expect("the mock always answers immediately");
+        let answer: TransportFut<'static> = Box::pin(ready(response));
         let Some(asked) = receipt_of else {
             return answer;
         };
@@ -283,9 +289,10 @@ fn deployments() -> ChainDeployments {
     ChainDeployments {
         usdc: USDC,
         pool_manager: POOL_MANAGER,
-        v022_perp_guard_hook: V022_HOOK,
         v1_perp_guard_hook: V1_HOOK,
         v1_perp_factory: Address::repeat_byte(0x0c),
+        v1_perp_factory_block: 0,
+        v1_perp_impl: Address::repeat_byte(0x0e),
         v1_withdrawal_controller_impl: Address::repeat_byte(0x0d),
     }
 }
@@ -354,33 +361,20 @@ impl Rpc {
         self.asserter.push_success(&Bytes::copy_from_slice(data));
     }
 
-    /// The next two `eth_call`s are the immutables of a market of `era`:
-    /// its pool key, naming the mocked chain's hook for the build, then
-    /// the build's pool id view.
-    pub(super) fn immutables(&self, era: Era) {
-        self.immutables_with_hooks(era, V022_HOOK, V1_HOOK);
+    /// A registered market's pool key and the matching entry on the chain's guard.
+    pub(super) fn immutables(&self) {
+        self.immutables_with_hook(V1_HOOK);
+        self.registration(PERP);
     }
 
-    pub(super) fn immutables_with_hooks(&self, era: Era, v022_hook: Address, v1_hook: Address) {
-        self.market_pool_key(era, v022_hook, v1_hook);
-        match era {
-            Era::Legacy | Era::Upgradeable => self.call::<Perp::POOL_IDCall>(&POOL_ID),
-            Era::V1 => self.call::<v1::Perp::poolIdCall>(&POOL_ID),
-        }
+    /// The same, for a market whose pool key names `hooks`.
+    pub(super) fn immutables_with_hook(&self, hooks: Address) {
+        self.call::<Perp::poolKeyCall>(&pool_key_with_hook(30, hooks));
     }
 
-    /// The pool key for a shared-selector send on the mocked chain.
-    pub(super) fn era_probe(&self, era: Era) {
-        self.market_pool_key(era, V022_HOOK, V1_HOOK);
-    }
-
-    fn market_pool_key(&self, era: Era, v022_hook: Address, v1_hook: Address) {
-        let hook = match era {
-            Era::Legacy => Address::ZERO,
-            Era::Upgradeable => v022_hook,
-            Era::V1 => v1_hook,
-        };
-        self.call::<Perp::poolKeyCall>(&pool_key_with_hook(30, hook));
+    /// The chain's guard answers its immutable registration for the pool.
+    pub(super) fn registration(&self, market: Address) {
+        self.call::<PerpGuardHook::perpsCall>(&market);
     }
 
     /// The calldata of every `eth_call` asked so far, in order; a
@@ -534,42 +528,10 @@ impl Rpc {
         self.asserter.push_success(&word);
     }
 
-    /// The next `eth_getProof` proves these `(slot, value)` pairs of
-    /// `account`'s storage; the proofs themselves are empty, since the
-    /// reads take the values on trust.
-    pub(super) fn proof(&self, account: Address, slots: impl IntoIterator<Item = (U256, U256)>) {
-        self.asserter.push_success(&EIP1186AccountProofResponse {
-            address: account,
-            balance: U256::ZERO,
-            code_hash: B256::ZERO,
-            nonce: 0,
-            storage_hash: B256::ZERO,
-            account_proof: Vec::new(),
-            storage_proof: slots
-                .into_iter()
-                .map(|(slot, value)| EIP1186StorageProof {
-                    key: B256::from(slot).into(),
-                    value,
-                    proof: Vec::new(),
-                })
-                .collect(),
-        });
-    }
-
     /// The next request fails as the node's own error, with no revert
     /// data: a transport-level failure.
     pub(super) fn fails(&self, message: &'static str) {
         self.asserter.push_failure_msg(message);
-    }
-
-    /// The next request is refused as a method the endpoint does not
-    /// serve (JSON-RPC `-32601`), the one answer worth remembering.
-    pub(super) fn method_not_found(&self) {
-        self.asserter.push_failure(ErrorPayload {
-            code: -32601,
-            message: "the method does not exist/is not available".into(),
-            data: None,
-        });
     }
 
     /// The next request fails with this error answer and `data`, raw JSON.
@@ -645,20 +607,18 @@ pub(super) fn solvency(bad_debt: u128, total_margin: u128) -> SolvencyState {
 }
 
 /// `makerDetails(id)` for a range over `[lower, upper]` holding
-/// `liquidity`; the accumulators are zero.
+/// `liquidity`, with distinct checkpoints.
 pub(super) fn maker(lower: i32, upper: i32, liquidity: u128) -> Maker {
     Maker {
         tickLower: Signed::try_from(lower).expect("a test tick fits int24"),
         tickUpper: Signed::try_from(upper).expect("a test tick fits int24"),
         liquidity,
-        lastLongUtilEarningsX96: U256::ZERO,
-        lastShortUtilEarningsX96: U256::ZERO,
-        capacity: Capacity { long: 0, short: 0 },
+        lastLpFeeGrowthInsideX128: U256::from(7u8),
         lastCumlFunding: MakerFunding {
-            belowX96: I256::ZERO,
-            withinX96: I256::ZERO,
-            divSqrtPriceWithinX96: I256::ZERO,
+            belowX96: I256::try_from(-8).expect("fits"),
+            withinInventoryX192: I256::try_from(9).expect("fits"),
         },
+        lastFundingCorrectionX128: I256::try_from(-10).expect("fits"),
     }
 }
 
@@ -669,6 +629,7 @@ pub(super) fn rates(funding_per_day_wad: i128) -> Rates {
         longUtilFeePerDay: 0,
         shortUtilFeePerDay: 0,
         lastTouch: Uint::ZERO,
+        lastMark: U256::ZERO,
     }
 }
 
@@ -716,28 +677,20 @@ pub(super) fn modules() -> Modules {
     }
 }
 
-/// `poolKey()` with this tick spacing, hookless: a build `58b42b7` market.
+/// `poolKey()` with this tick spacing, naming the mocked chain's guard
+/// hook: a market this crate serves.
 pub(super) fn pool_key(tick_spacing: i32) -> PoolKey {
-    PoolKey {
-        currency0: Address::ZERO,
-        currency1: Address::ZERO,
-        fee: Uint::ZERO,
-        tickSpacing: Signed::try_from(tick_spacing).expect("fits int24"),
-        hooks: Address::ZERO,
-    }
-}
-
-/// `poolKey()` with the mocked chain's `v0.2.2` guard hook: a
-/// `v0.2.2-upgradeable` market.
-pub(super) fn pool_key_hooked(tick_spacing: i32) -> PoolKey {
-    pool_key_with_hook(tick_spacing, V022_HOOK)
+    pool_key_with_hook(tick_spacing, V1_HOOK)
 }
 
 /// `poolKey()` naming `hooks`.
 pub(super) fn pool_key_with_hook(tick_spacing: i32, hooks: Address) -> PoolKey {
     PoolKey {
+        currency0: Address::ZERO,
+        currency1: Address::ZERO,
+        fee: Uint::ZERO,
+        tickSpacing: Signed::try_from(tick_spacing).expect("fits int24"),
         hooks,
-        ..pool_key(tick_spacing)
     }
 }
 
@@ -753,56 +706,19 @@ pub(super) fn open_interest(long: u128, short: u128) -> OpenInterest {
 
 /// `positions(id)` for a position holding this margin and no exposure.
 /// Zero margin and zero delta together are how the contract reports a
-/// position that never existed or was burned.
+/// position that never existed or was closed.
 pub(super) fn position(margin: u128) -> Position {
+    position_with(0, 0, margin, 0)
+}
+
+/// `positions(id)` for a position of `perp` and `usd` (packed into
+/// `delta`, `amount0` high) on `margin`, last settled at `funding`.
+pub(super) fn position_with(perp: i128, usd: i128, margin: u128, funding: i128) -> Position {
     Position {
-        delta: I256::ZERO,
+        delta: pack_balance_delta(perp, usd),
         margin,
-        liqMarginRatio: Uint::ZERO,
-        backstopMarginRatio: Uint::ZERO,
-        lastCumlFundingX96: I256::ZERO,
+        lastCumlFundingX96: I256::try_from(funding).expect("i128 fits I256"),
     }
-}
-
-/// One ABI word of a signed value.
-fn signed_word(value: i128) -> [u8; 32] {
-    I256::try_from(value)
-        .expect("i128 fits I256")
-        .to_be_bytes::<32>()
-}
-
-/// One ABI word of an unsigned value.
-fn word(value: u128) -> [u8; 32] {
-    U256::from(value).to_be_bytes::<32>()
-}
-
-/// A `v1.0.0` taker's row as the chain returns it, three words:
-/// `delta` (the packed `BalanceDelta`, `amount0` high), `margin`,
-/// `lastCumlFundingX96`.
-pub(super) fn v1_position_words(perp: i128, usd: i128, margin: u128, funding: i128) -> Vec<u8> {
-    [
-        pack_balance_delta(perp, usd).to_be_bytes::<32>(),
-        word(margin),
-        signed_word(funding),
-    ]
-    .concat()
-}
-
-/// A `v1.0.0` maker's details as the chain returns them, seven words:
-/// the band (`tickLower`, `tickUpper`, `liquidity`), the fee-growth
-/// checkpoint, the nested `MakerFunding` (`belowX96`,
-/// `withinInventoryX192`) and the funding correction.
-pub(super) fn v1_maker_words(lower: i32, upper: i32, liquidity: u128) -> Vec<u8> {
-    [
-        signed_word(lower.into()),
-        signed_word(upper.into()),
-        word(liquidity),
-        word(7),
-        signed_word(-8),
-        signed_word(9),
-        signed_word(-10),
-    ]
-    .concat()
 }
 
 /// A call's selector: its first four bytes.
