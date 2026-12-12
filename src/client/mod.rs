@@ -38,7 +38,6 @@
 #![doc = "\n\nThe design of this module: [`src/client/DESIGN.md`](https://github.com/StrobeLabs/perpcity-rust-sdk/blob/main/src/client/DESIGN.md)."]
 
 mod chain;
-mod maker_equity;
 mod market;
 #[cfg(test)]
 mod mock;
@@ -46,7 +45,6 @@ mod mock;
 mod position_dispatch_tests;
 mod queries;
 mod state;
-mod taker_health;
 mod trades;
 mod transactions;
 #[cfg(test)]
@@ -54,7 +52,6 @@ mod v1_market_tests;
 mod v1_trades;
 
 pub use chain::{Balances, ChainDeployments, ChainReader};
-pub use maker_equity::{MakerEquityKind, MakerEquityOutcome};
 pub use market::{MarketReader, PositionRole};
 pub use queries::{
     Bounds, Era, Fees, LpFee, LpFeeCurve, MarketConfig, MarketSnapshot, OpenInterest,
@@ -65,9 +62,7 @@ pub use state::{
     SolvencyState, StateAt, StoredMarginRatios, TvlCap,
 };
 pub use trades::{
-    AdjustMakerParams, AdjustMakerResult, AdjustTakerParams, AdjustTakerResult,
     ExactAdjustMakerParams, ExactAdjustTakerParams, ExactOpenMakerParams, ExactOpenTakerParams,
-    OpenMakerParams, OpenResult, OpenTakerParams,
 };
 pub use transactions::TxBuilder;
 pub use v1_trades::{
@@ -104,17 +99,6 @@ pub const ARBITRUM_USDC: Address = address!("af88d065e77c8cC2239327C5EDb3A432268
 /// (`ExternalAddresses.sol`), NOT Circle's testnet USDC (`0x75faf…`). It is a
 /// Solady-style ERC20 with an open `mint`.
 pub const ARBITRUM_SEPOLIA_USDC: Address = address!("BEF280BefeE2Cb28c20D1E4Cc1da999B4DA0f1fD");
-
-/// The pre-`v1.0.0` `PerpFactory` on Arbitrum Sepolia, whose markets are
-/// hookless ([`Era::Legacy`]).
-pub const ARBITRUM_SEPOLIA_PERP_FACTORY: Address =
-    address!("a54F81e7BD5C0d52d6fdE2ba40d0B1123d53E7a7");
-
-/// The `PerpGuardHook` in every `v0.2.2-upgradeable` pool on Arbitrum One
-/// (the factory's `PERP_GUARD_HOOK()`).
-pub const ARBITRUM_V022_PERP_GUARD_HOOK: Address =
-    address!("561Ae0C8d4f3AeeaeB92Fa892281A4dA97De0AA0");
-
 /// The `v1.0.0` `PerpFactory` on Arbitrum One.
 pub const ARBITRUM_V1_PERP_FACTORY: Address = address!("1c4ad3b988d5643dE581d078abf515E77c185E18");
 
@@ -128,12 +112,6 @@ pub const ARBITRUM_V1_PERP_GUARD_HOOK: Address =
 /// `WITHDRAWAL_CONTROLLER_IMPL()`).
 pub const ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL: Address =
     address!("9E77b049B0C7320D80B86Cc2de4411CC016b00C4");
-
-/// The `PerpGuardHook` of the `v0.2.2-upgradeable` rehearsal factory
-/// (`0x4C9D…87e0`) on Arbitrum Sepolia.
-pub const ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK: Address =
-    address!("f03fF5e350EA455B452a83ef89a3bcbcD6F98aa0");
-
 /// The `v1.0.0` `PerpFactory` on Arbitrum Sepolia.
 pub const ARBITRUM_SEPOLIA_V1_PERP_FACTORY: Address =
     address!("FD7491670e03c522078448d87411091c23b757Fb");
