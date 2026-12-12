@@ -43,11 +43,11 @@ src/
   types.rs            # Client-facing types (Deployments, params/results)
   constants.rs        # Protocol constants + SDK read-policy constants
   contracts.rs        # Alloy sol! contract bindings (Perp, PerpFactory, ...)
+  events.rs           # MarketEvent: a log decoded by topic (TapeAddresses::decode checks the emitter)
   convert.rs          # f64 <-> on-chain representation conversions
   client/
     mod.rs            # PerpClient construction, accessors, network constants
     queries.rs        # Read operations (market data, positions, balances)
-    maker_equity.rs   # Block-pinned maker-equity batch read
     trades.rs         # Write operations (open/adjust/close, liquidations)
     transactions.rs   # TxBuilder: simulate, sign, broadcast, poll receipts
   errors/
@@ -58,7 +58,6 @@ src/
     decode.rs         # Revert-selector decoding
   feeds/
     market.rs         # MarketFeed: live WebSocket market events
-    events.rs         # MarketEvent decoding (both deployed eras)
     block.rs          # Block-header feed
     taker.rs          # Live taker-book publisher
   math/
@@ -67,7 +66,6 @@ src/
     position.rs       # Entry price, PnL, leverage, liquidation price
     ema.rs            # Contract-exact EMA advancement
     swap.rs           # Local V4 taker swap simulation
-    maker_equity.rs   # Contract-exact maker settle preview
     storage.rs        # Storage-slot math (crate-internal)
     fixed_point.rs    # mulDiv / rounding primitives (crate-internal)
   hft/
@@ -90,7 +88,6 @@ examples/
   hft_bot.rs          # High-frequency trading bot
   race.rs             # Transaction racing example
   taker_price_impact.rs # Local exact taker quoting
-  maker_equity.rs     # Batched maker settle previews + gated liquidation
   aws_kms_signer.rs   # AWS KMS signing (requires --features aws)
 benches/
   math_bench.rs       # Pure math benchmarks

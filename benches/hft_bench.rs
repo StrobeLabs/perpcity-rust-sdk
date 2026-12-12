@@ -8,13 +8,13 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::collections::HashMap;
 
+use perpcity_sdk::UsdcAtoms;
 use perpcity_sdk::hft::gas::{FeeCache, GasLimits, Urgency};
 use perpcity_sdk::hft::latency::LatencyTracker;
 use perpcity_sdk::hft::nonce::NonceManager;
 use perpcity_sdk::hft::pipeline::{PipelineConfig, TxPipeline, TxRequest};
 use perpcity_sdk::hft::position_manager::{ManagedPosition, PositionManager};
-use perpcity_sdk::hft::state_cache::{BalanceKey, CachedFees, StateCache, StateCacheConfig};
-use perpcity_sdk::{LpFee, Ratio, UsdcAtoms};
+use perpcity_sdk::hft::state_cache::{BalanceKey, StateCache, StateCacheConfig};
 
 // ---------------------------------------------------------------------------
 // Nonce benchmarks
@@ -153,23 +153,6 @@ fn bench_state_cache(c: &mut Criterion) {
         b.iter(|| cache.get_funding_rate(black_box(&perp), black_box(1001)))
     });
 
-    // Fees read (slow layer, 20-byte key)
-    group.bench_function("get_fees/hit", |b| {
-        let mut cache = StateCache::new(StateCacheConfig::default());
-        let addr = [0xDD; 20];
-        cache.put_fees(
-            addr,
-            CachedFees {
-                creator_fee: Ratio::from_e6(1_000).unwrap(),
-                insurance_fee: Ratio::from_e6(500).unwrap(),
-                lp_fee: LpFee::Fixed(Ratio::from_e6(3_000).unwrap()),
-                liquidation_fee: Ratio::from_e6(10_000).unwrap(),
-            },
-            1000,
-        );
-        b.iter(|| cache.get_fees(black_box(&addr), black_box(1050)))
-    });
-
     // Balance read (keyed by token and holder)
     group.bench_function("get_balance/hit", |b| {
         let mut cache = StateCache::new(StateCacheConfig::default());
@@ -285,7 +268,7 @@ fn bench_pipeline(c: &mut Criterion) {
                     to: [0xAA; 20],
                     calldata: vec![0x01, 0x02, 0x03, 0x04],
                     value: 0,
-                    gas_limit: GasLimits::OPEN_TAKER,
+                    gas_limit: GasLimits::V1_OPEN_TAKER,
                     urgency: Urgency::Normal,
                 }),
                 black_box(&gc),
@@ -306,7 +289,7 @@ fn bench_pipeline(c: &mut Criterion) {
                     to: black_box([0xAA; 20]),
                     calldata: calldata.clone(),
                     value: 0,
-                    gas_limit: GasLimits::OPEN_TAKER,
+                    gas_limit: GasLimits::V1_OPEN_TAKER,
                     urgency: Urgency::Normal,
                 },
                 &gc,
@@ -326,7 +309,7 @@ fn bench_pipeline(c: &mut Criterion) {
                     to: [0xAA; 20],
                     calldata: vec![],
                     value: 0,
-                    gas_limit: GasLimits::OPEN_TAKER,
+                    gas_limit: GasLimits::V1_OPEN_TAKER,
                     urgency: Urgency::Normal,
                 },
                 &gc,
@@ -456,7 +439,7 @@ fn bench_trading_tick(c: &mut Criterion) {
                     to: [0xAA; 20],
                     calldata: calldata.clone(),
                     value: 0,
-                    gas_limit: GasLimits::OPEN_TAKER,
+                    gas_limit: GasLimits::V1_OPEN_TAKER,
                     urgency: Urgency::Normal,
                 },
                 &gc,
@@ -488,7 +471,6 @@ fn bench_struct_sizes(c: &mut Criterion) {
             let pending_tx_size = std::mem::size_of::<PendingTx>();
             let gas_fees_size = std::mem::size_of::<GasFees>();
             let latency_stats_size = std::mem::size_of::<LatencyStats>();
-            let cached_fees_size = std::mem::size_of::<CachedFees>();
             let managed_position_size = std::mem::size_of::<ManagedPosition>();
 
             // Assert reasonable sizes (catches accidental field additions)
@@ -504,17 +486,11 @@ fn bench_struct_sizes(c: &mut Criterion) {
                 latency_stats_size <= 64,
                 "LatencyStats exceeds cache line: {latency_stats_size}"
             );
-            assert!(
-                // The inline v1 LP fee curve brings CachedFees to 80 bytes on x86_64.
-                cached_fees_size <= 80,
-                "CachedFees exceeds its v1 size budget: {cached_fees_size}"
-            );
 
             black_box((
                 pending_tx_size,
                 gas_fees_size,
                 latency_stats_size,
-                cached_fees_size,
                 managed_position_size,
             ))
         })
