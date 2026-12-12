@@ -5,26 +5,49 @@
 //!
 //! Requires:
 //! - `WS_URL` environment variable (e.g. `wss://arb-sepolia.g.alchemy.com/v2/<key>`)
+//! - `PERP`, `BEACON` and `WITHDRAWAL_CONTROLLER`: a `v1.0.0` market on
+//!   that chain, its beacon and its withdrawal controller
 //!
 //! Run with:
 //!
 //! ```bash
-//! WS_URL="wss://..." cargo test --test ws_feed -- --ignored --nocapture
+//! WS_URL="wss://..." PERP=0x... BEACON=0x... WITHDRAWAL_CONTROLLER=0x... \
+//!     cargo test --test ws_feed -- --ignored --nocapture
 //! ```
 
 use std::time::Duration;
 
-use alloy::primitives::{Address, address};
+use alloy::primitives::{Address, B256};
 
-use perpcity_sdk::events::MarketEvent;
+use perpcity_sdk::ARBITRUM_SEPOLIA_POOL_MANAGER;
+use perpcity_sdk::events::{MarketEvent, V1Event};
 use perpcity_sdk::feeds::MarketFeed;
+use perpcity_sdk::history::TapeAddresses;
 use perpcity_sdk::transport::ws::{ReconnectConfig, WsManager};
 
-// ── Deployed addresses (Arbitrum Sepolia) ─────────────────────────────
+/// The address in the environment variable `name`.
+fn address(name: &str) -> Address {
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} environment variable must be set"))
+        .parse()
+        .unwrap_or_else(|_| panic!("{name} is not an address"))
+}
 
-// CITI-NYC market on Arbitrum Sepolia and its beacon.
-const PERP: Address = address!("6d4051Ffb71f391a5B4D8643a29Ec6F66F67df50");
-const BEACON: Address = address!("8e7e8f46b95d44d2baee933c35d3e3e17dcc2009");
+/// The market as the feed reads it. The feed does not subscribe to the
+/// pool, so its id is unused here.
+fn addresses() -> TapeAddresses {
+    TapeAddresses {
+        perp: address("PERP"),
+        beacon: address("BEACON"),
+        beacon_history: Default::default(),
+        pool_manager: ARBITRUM_SEPOLIA_POOL_MANAGER,
+        pool_id: B256::ZERO,
+        withdrawal_controller: Some(address("WITHDRAWAL_CONTROLLER")),
+        controller_starts: Default::default(),
+        last_controller_rotation: None,
+        controller_block: None,
+    }
+}
 
 #[tokio::test]
 #[ignore] // Requires live WS endpoint — run with: cargo test --test ws_feed -- --ignored --nocapture
@@ -37,8 +60,9 @@ async fn subscribe_and_receive_event() {
         .expect("failed to connect WebSocket");
     println!("Connected.");
 
-    println!("Subscribing to events for perp {PERP}...");
-    let mut feed = MarketFeed::subscribe(&ws, PERP, BEACON)
+    let addresses = addresses();
+    println!("Subscribing to events for perp {}...", addresses.perp);
+    let mut feed = MarketFeed::subscribe(&ws, addresses)
         .await
         .expect("failed to subscribe");
     println!("Subscribed. Waiting for events (timeout: 120s)...\n");
@@ -49,22 +73,23 @@ async fn subscribe_and_receive_event() {
         Ok(Some(Ok(event))) => {
             println!("Received event:");
             match &event {
-                MarketEvent::TakerOpened { pos_id, swap } => {
+                MarketEvent::V1(V1Event::TakerOpened { pos_id, swap, .. }) => {
                     println!(
                         "  TakerOpened — pos_id: {pos_id}, pool price: {:?}",
                         swap.pool_price.to_f64()
                     );
                 }
-                MarketEvent::MakerOpened { pos_id } => {
+                MarketEvent::V1(V1Event::MakerOpened { pos_id, .. }) => {
                     println!("  MakerOpened — pos_id: {pos_id}");
                 }
-                MarketEvent::TakerClosed { pos_id, swap, .. } => {
+                MarketEvent::V1(V1Event::TakerClosed(change)) => {
                     println!(
-                        "  TakerClosed — pos_id: {pos_id}, pool price: {:?}",
-                        swap.pool_price.to_f64()
+                        "  TakerClosed — pos_id: {}, pool price: {:?}",
+                        change.pos_id,
+                        change.swap.pool_price.to_f64()
                     );
                 }
-                MarketEvent::OpenInterestUpdated { open_interest } => {
+                MarketEvent::V1(V1Event::OpenInterestUpdated { open_interest }) => {
                     println!(
                         "  OpenInterestUpdated — long: {}, short: {}",
                         open_interest.long.perp(),
