@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 #[derive(Debug, Clone)]
 pub struct Node {
     /// The node's name: its directory below `src`, `history` or
-    /// `history/replay`; `""` for the root.
+    /// `history/tape`; `""` for the root.
     pub name: String,
     pub path: PathBuf,
     pub text: String,
@@ -25,7 +25,7 @@ impl Node {
     }
 
     /// The top-level module the node sits in: `history` for both `history`
-    /// and `history/replay`.
+    /// and `history/tape`.
     pub fn component(&self) -> &str {
         self.name.split('/').next().unwrap_or("")
     }
@@ -46,7 +46,7 @@ impl Node {
 }
 
 /// The node that owns a module: the deepest one whose path is a prefix of
-/// `module`, so a type in `history::replay` belongs to the replay node when
+/// `module`, so a type in `history::tape` belongs to the tape node when
 /// one exists and to the history node otherwise.
 pub fn owner<'a>(nodes: &'a [Node], module: &[String]) -> Option<&'a Node> {
     nodes
@@ -85,7 +85,7 @@ pub struct Table {
 
 /// The root node and every `DESIGN.md` under `src`, nested modules
 /// included, in path order. A nested node is named by its path below
-/// `src`, so `src/history/replay/DESIGN.md` is the node `history/replay`.
+/// `src`, so `src/history/tape/DESIGN.md` is the node `history/tape`.
 pub fn discover(root: &Path) -> Result<Vec<Node>> {
     let mut nodes = vec![Node {
         name: String::new(),

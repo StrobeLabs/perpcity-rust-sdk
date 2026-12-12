@@ -42,8 +42,9 @@ use perpcity_sdk::hft::latency::LatencyTracker;
 use perpcity_sdk::hft::position_manager::{ManagedPosition, PositionManager, TriggerType};
 use perpcity_sdk::transport::config::Strategy;
 use perpcity_sdk::{
-    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, ChainDeployments, ChainReader, HftTransport,
-    OpenTakerParams, PerpClient, TransportConfig, Urgency,
+    ARBITRUM_SEPOLIA_CHAIN_ID, ARBITRUM_SEPOLIA_USDC, ChainDeployments, ChainReader,
+    ExactOpenTakerParams, HftTransport, MaxTotalFee, PerpClient, PerpDelta, TransportConfig,
+    Urgency, UsdcAtoms,
 };
 
 /// Number of blocks to run the HFT loop before exiting.
@@ -175,7 +176,10 @@ async fn main() -> perpcity_sdk::Result<()> {
     println!("\n=== Market Config ===");
     println!("  Max leverage: {:.0}x", config.bounds.max_taker_leverage);
     println!("  Min margin:   {:.2} USDC", config.bounds.min_margin);
-    println!("  LP fee:       {:?}", config.fees.lp_fee);
+    println!(
+        "  Maximum swap fee: {:.4}%",
+        config.fees.max_swap_fee.fraction() * 100.0
+    );
 
     let balance = client.get_usdc_balance().await?;
     println!("  Wallet USDC:  {balance:.2}");
@@ -229,9 +233,8 @@ async fn main() -> perpcity_sdk::Result<()> {
                 trigger.position_id, trigger.trigger_price
             );
 
-            // In production, this would close the on-chain position.
-            // For the example, we just untrack it.
-            // client.close_position(U256::from(trigger.position_id), &CloseParams { ... }, Urgency::High).await?;
+            // In production, this would close the on-chain position
+            // (`client.close_taker`). For the example, we just untrack it.
             pos_manager.untrack(trigger.position_id);
         }
 
@@ -259,21 +262,24 @@ async fn main() -> perpcity_sdk::Result<()> {
             );
 
             // Open position on-chain. perp_delta > 0 = long, < 0 = short.
-            let perp_delta = if is_long {
-                TRADE_PERP_SIZE
+            // A long's limit is the most USDC it may cost and a short's the
+            // least it may receive: 5% either side of the pool price. The
+            // fee bound is sized for the larger of the two volumes.
+            let notional = price * TRADE_PERP_SIZE;
+            let (perp_delta, amt1_limit) = if is_long {
+                (TRADE_PERP_SIZE, notional * 1.05)
             } else {
-                -TRADE_PERP_SIZE
+                (-TRADE_PERP_SIZE, notional * 0.95)
             };
+            let params = ExactOpenTakerParams {
+                margin: UsdcAtoms::try_from(TRADE_MARGIN)?,
+                perp_delta: PerpDelta::try_from(perp_delta)?,
+                amt1_limit: UsdcAtoms::try_from(amt1_limit)?,
+            };
+            let fee = MaxTotalFee::ForVolume(UsdcAtoms::try_from(notional * 1.05)?);
             let tx_start = Instant::now();
             match client
-                .open_taker(
-                    &OpenTakerParams {
-                        margin: TRADE_MARGIN,
-                        perp_delta,
-                        amt1_limit: 0,
-                    },
-                    Urgency::High,
-                )
+                .open_taker(client.address(), &params, fee, Urgency::High)
                 .await
             {
                 Ok(open_result) => {

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use alloy::sol_types::SolCall;
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::{Perp, PerpV022, v1};
+use crate::contracts::v1;
 
 /// 4-byte function selector (first 4 bytes of calldata).
 type Selector = [u8; 4];
@@ -41,21 +41,11 @@ impl GasLimits {
     pub const ETH_TRANSFER: u64 = 21_000;
     /// ERC-20 `approve` call.
     pub const APPROVE: u64 = 60_000;
-    /// Open a taker position (market order).
-    pub const OPEN_TAKER: u64 = 700_000;
-    /// Open a maker position (range order).
-    pub const OPEN_MAKER: u64 = 800_000;
-    /// Close any position.
-    pub const CLOSE_POSITION: u64 = 600_000;
-    /// Adjust position notional (add/remove exposure).
-    pub const ADJUST_NOTIONAL: u64 = 500_000;
-    /// Adjust position margin (add/remove collateral).
-    pub const ADJUST_MARGIN: u64 = 500_000;
     /// Liquidate a maker or taker position. Deliberately generous: Arbitrum
     /// liquidations have run out of gas where `eth_estimateGas` passed, so
     /// the liquidation paths pin this bound instead of estimating.
     pub const LIQUIDATE: u64 = 3_000_000;
-    // Lower bounds on a `v1.0.0` trade's limit, not limits: the limit sent
+    // Lower bounds on a trade's limit, not limits: the limit sent
     // is the larger of this and 120% of an `eth_estimateGas` run with the
     // head's state at the next second (see `PerpClient::simulate`). A v1
     // trade's gas grows with the initialized ticks in the utilization band
@@ -104,15 +94,6 @@ impl GasLimits {
 /// over-generous limit is close to free: the chain charges for gas used, not
 /// gas reserved.
 fn estimate_floor(selector: &Selector) -> Option<u64> {
-    const OPEN_TAKER: Selector = Perp::openTakerCall::SELECTOR;
-    const OPEN_MAKER: Selector = Perp::openMakerCall::SELECTOR;
-    const ADJUST_TAKER: Selector = Perp::adjustTakerCall::SELECTOR;
-    const ADJUST_MAKER: Selector = Perp::adjustMakerCall::SELECTOR;
-    const LIQUIDATE_TAKER: Selector = Perp::liquidateTakerCall::SELECTOR;
-    const LIQUIDATE_MAKER: Selector = Perp::liquidateMakerCall::SELECTOR;
-    const LIQUIDATE_TAKER_V022: Selector = PerpV022::liquidateTakerCall::SELECTOR;
-    const LIQUIDATE_MAKER_V022: Selector = PerpV022::liquidateMakerCall::SELECTOR;
-
     match *selector {
         v1::Perp::openTakerCall::SELECTOR => Some(GasLimits::V1_OPEN_TAKER),
         v1::Perp::adjustTakerCall::SELECTOR => Some(GasLimits::V1_ADJUST_TAKER),
@@ -121,10 +102,7 @@ fn estimate_floor(selector: &Selector) -> Option<u64> {
         v1::Perp::moveMakerCall::SELECTOR => Some(GasLimits::V1_MOVE_MAKER),
         v1::Perp::backstopTakerCall::SELECTOR => Some(GasLimits::V1_BACKSTOP_TAKER),
         v1::Perp::backstopMakerCall::SELECTOR => Some(GasLimits::V1_BACKSTOP_MAKER),
-        OPEN_TAKER => Some(GasLimits::OPEN_TAKER),
-        OPEN_MAKER => Some(GasLimits::OPEN_MAKER),
-        ADJUST_TAKER | ADJUST_MAKER => Some(GasLimits::ADJUST_NOTIONAL),
-        LIQUIDATE_TAKER | LIQUIDATE_MAKER | LIQUIDATE_TAKER_V022 | LIQUIDATE_MAKER_V022 => {
+        v1::Perp::liquidateTakerCall::SELECTOR | v1::Perp::liquidateMakerCall::SELECTOR => {
             Some(GasLimits::LIQUIDATE)
         }
         _ => None,
@@ -546,12 +524,12 @@ mod tests {
     fn gas_limits_are_reasonable() {
         // Ensure limits are in a sane range (not accidentally 0 or astronomical)
         assert!(GasLimits::APPROVE > 20_000 && GasLimits::APPROVE < 200_000);
-        assert!(GasLimits::OPEN_TAKER > 200_000 && GasLimits::OPEN_TAKER < 2_000_000);
-        assert!(GasLimits::CLOSE_POSITION > 100_000 && GasLimits::CLOSE_POSITION < 2_000_000);
+        assert!(GasLimits::V1_OPEN_TAKER > 200_000 && GasLimits::V1_OPEN_TAKER < 2_000_000);
+        assert!(GasLimits::V1_ADJUST_TAKER > 100_000 && GasLimits::V1_ADJUST_TAKER < 2_000_000);
         // Maker is more expensive than taker (more Uniswap V4 work)
-        assert!(GasLimits::OPEN_MAKER > GasLimits::OPEN_TAKER);
+        assert!(GasLimits::V1_OPEN_MAKER > GasLimits::V1_OPEN_TAKER);
         // Liquidations get the most headroom (close swap + settle + fees).
-        assert!(GasLimits::LIQUIDATE > GasLimits::OPEN_MAKER);
+        assert!(GasLimits::LIQUIDATE > GasLimits::V1_ADJUST_TAKER);
     }
 
     // ── GasLimitCache tests ───────────────────────────────────────
@@ -574,10 +552,10 @@ mod tests {
         // A tick-crossing adjust costs more than the cheap one that seeded the
         // cache; the floor keeps the limit at the empirical constant.
         let mut cache = GasLimitCache::new();
-        let selector = Perp::adjustTakerCall::SELECTOR;
+        let selector = v1::Perp::adjustTakerCall::SELECTOR;
 
         cache.put(selector, 313_000, 0);
-        assert_eq!(cache.get(&selector, 0), Some(GasLimits::ADJUST_NOTIONAL));
+        assert_eq!(cache.get(&selector, 0), Some(GasLimits::V1_ADJUST_TAKER));
     }
 
     #[test]
@@ -585,10 +563,10 @@ mod tests {
         // The floor is a bound, not a pin: an expensive call keeps its own
         // headroom.
         let mut cache = GasLimitCache::new();
-        let selector = Perp::adjustTakerCall::SELECTOR;
+        let selector = v1::Perp::adjustTakerCall::SELECTOR;
 
-        cache.put(selector, 900_000, 0);
-        assert_eq!(cache.get(&selector, 0), Some(1_080_000)); // 900k x 1.2
+        cache.put(selector, 2_000_000, 0);
+        assert_eq!(cache.get(&selector, 0), Some(2_400_000)); // 2M x 1.2
     }
 
     #[test]
