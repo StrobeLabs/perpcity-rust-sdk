@@ -1,5 +1,6 @@
-//! Block-pinned v1 liquidation previews, close capacity and collateral totals.
+//! Block-pinned position previews, close capacity and collateral totals.
 
+use alloy::hex;
 use alloy::primitives::{Bytes, U256};
 use alloy::sol_types::{SolCall, SolError};
 use alloy::transports::RpcError;
@@ -9,9 +10,13 @@ use crate::contracts::v1;
 use crate::errors::Result;
 use crate::math::capacity::Capacity;
 use crate::storage::v1_perp_physical_cap_slots;
+use crate::transport::fault::{ExecutionEvidence, execution_evidence};
 use crate::units::{PerSide, PerpAtoms, UsdcAtoms};
 
 use super::{RowOutcome, StateAt, decode_exact, decode_exact_row, pinned_read_error};
+
+/// Preview calls accrue and can walk utilization ticks for each maker.
+pub(super) const MAX_PREVIEW_BATCH: usize = 32;
 
 /// V1 collateral cap and accounted collateral, in USDC atoms at one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,65 +47,67 @@ fn preview_revert(data: &Bytes) -> Result<Option<v1::PositionPreview>> {
 }
 
 impl StateAt {
-    /// Read the v1 liquidation preview at this block. `None` for a
+    /// Read the liquidation preview at this block. `None` for a
     /// position that is not open, as in [`Self::preview_positions`]; any
     /// other revert keeps its selector and transience, as a batch row does.
     pub async fn preview_position(&self, pos_id: U256) -> Result<Option<v1::PositionPreview>> {
-        self.require_read_era(true, "preview_position").await?;
+        self.served().await?;
         let call = v1::Perp::new(self.market.perp, self.market.chain.provider())
             .previewPosition(pos_id)
             .block(self.id())
             .call_raw()
             .await;
-        // A node answers a revert without data as a bare `execution
-        // reverted`; that is the empty row a batch reads, not a read error.
         let revert = match &call {
             Err(alloy::contract::Error::TransportError(RpcError::ErrorResp(payload))) => {
-                payload.as_revert_data().or_else(|| {
-                    payload
-                        .message
-                        .contains("execution reverted")
-                        .then(Bytes::new)
-                })
+                execution_evidence(payload)
             }
             _ => None,
         };
-        if let Some(data) = revert {
-            return preview_revert(&data);
+        if let Some(ExecutionEvidence::Revert(data)) = revert {
+            let bytes = data.map_or_else(Vec::new, |data| {
+                hex::decode(data).expect("execution evidence contains validated hex")
+            });
+            return preview_revert(&bytes.into());
         }
         let bytes = call.map_err(|e| self.read_error(e))?;
         decode_exact::<v1::Perp::previewPositionCall>(pos_id, &bytes, "previewPosition").map(Some)
     }
 
-    /// Read v1 previews in input order, each row as
-    /// [`Self::preview_position`] reads it.
+    /// Read previews in input order, with up to 32 positions per multicall:
+    /// exactly one [`RowOutcome`] per id, each row read as
+    /// [`Self::preview_position`] reads it. An identity read that fails, or
+    /// a market this crate does not serve, marks every id failed.
     pub async fn preview_positions(
         &self,
         pos_ids: &[U256],
-    ) -> Result<Vec<RowOutcome<v1::PositionPreview>>> {
-        self.require_read_era(true, "preview_positions").await?;
-        if pos_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .rows(
-                pos_ids,
-                |pos_id| [v1::Perp::previewPositionCall { posId: pos_id }.abi_encode()],
-                |id, [row]| {
-                    if !row.success {
-                        return preview_revert(&row.returnData);
-                    }
-                    decode_exact_row::<v1::Perp::previewPositionCall>(id, row, "previewPosition")
+    ) -> Vec<RowOutcome<v1::PositionPreview>> {
+        match self.batch_served(pos_ids).await {
+            Err(outcomes) => outcomes,
+            Ok(()) => {
+                self.rows(
+                    pos_ids,
+                    MAX_PREVIEW_BATCH,
+                    |pos_id| [v1::Perp::previewPositionCall { posId: pos_id }.abi_encode()],
+                    |id, [row]| {
+                        if !row.success {
+                            return preview_revert(&row.returnData);
+                        }
+                        decode_exact_row::<v1::Perp::previewPositionCall>(
+                            id,
+                            row,
+                            "previewPosition",
+                        )
                         .map(Some)
-                },
-            )
-            .await)
+                    },
+                )
+                .await
+            }
+        }
     }
 
     /// Physical long-close and short-close depth at this block, in perp atoms.
     pub async fn physical_close_capacity(&self) -> Result<Capacity> {
-        self.require_read_era(true, "physical_close_capacity")
-            .await?;
+        self.served().await?;
         let depth = v1::Perp::new(self.market.perp, self.market.chain.provider())
             .physicalCloseCapacity()
             .block(self.id())
@@ -120,8 +127,7 @@ impl StateAt {
     /// whole-atom depth shifted left 64 bits is only a conservative lower
     /// limit there.
     pub async fn physical_close_capacity_x64(&self) -> Result<PerSide<U256>> {
-        self.require_read_era(true, "physical_close_capacity_x64")
-            .await?;
+        self.served().await?;
         let chain = &self.market.chain;
         let [long, short] = v1_perp_physical_cap_slots();
         let context = "physical close capacity at the market's slots";
@@ -140,7 +146,7 @@ impl StateAt {
     /// the last one, the `last` argument of
     /// [`MarketCapacity::fits_maker_removal`](crate::MarketCapacity::fits_maker_removal).
     pub async fn maker_liquidity(&self) -> Result<U256> {
-        self.require_read_era(true, "maker_liquidity").await?;
+        self.served().await?;
         let state = v1::Perp::new(self.market.perp, self.market.chain.provider())
             .fundingState()
             .block(self.id())
@@ -152,7 +158,7 @@ impl StateAt {
 
     /// Read the two collateral totals at this block.
     pub async fn tvl_cap(&self) -> Result<TvlCap> {
-        self.require_read_era(true, "tvl_cap").await?;
+        self.served().await?;
         let perp = v1::Perp::new(self.market.perp, self.market.chain.provider());
         let (cap, accounted) = self
             .market

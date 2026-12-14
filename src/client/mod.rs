@@ -38,7 +38,6 @@
 #![doc = "\n\nThe design of this module: [`src/client/DESIGN.md`](https://github.com/StrobeLabs/perpcity-rust-sdk/blob/main/src/client/DESIGN.md)."]
 
 mod chain;
-mod maker_equity;
 mod market;
 #[cfg(test)]
 mod mock;
@@ -46,7 +45,6 @@ mod mock;
 mod position_dispatch_tests;
 mod queries;
 mod state;
-mod taker_health;
 mod trades;
 mod transactions;
 #[cfg(test)]
@@ -54,38 +52,36 @@ mod v1_market_tests;
 mod v1_trades;
 
 pub use chain::{Balances, ChainDeployments, ChainReader};
-pub use maker_equity::{MakerEquityKind, MakerEquityOutcome};
 pub use market::{MarketReader, PositionRole};
+pub(crate) use queries::MarketImmutables;
 pub use queries::{
-    Bounds, Era, Fees, LpFee, LpFeeCurve, MarketConfig, MarketSnapshot, OpenInterest,
+    Bounds, Fees, LpFeeCurve, MarketConfig, MarketSnapshot, OpenInterest, StandardFees,
 };
-pub use state::Books;
 pub use state::{
-    MAX_ROW_BATCH, MarginRatioTriple, MarginRatios, MarketRates, PositionRow, RowOutcome,
-    SolvencyState, StateAt, StoredMarginRatios, TvlCap,
+    ClaimStatus, ExitRateLimit, MAX_ROW_BATCH, MarginRatioTriple, MarginRatios, MarketRates,
+    PositionRow, RowOutcome, SolvencyState, StateAt, TvlCap, V1Authority, V1FeeFund,
+    WithdrawalClaim, WithdrawalControllerState,
 };
 pub use trades::{
-    AdjustMakerParams, AdjustMakerResult, AdjustTakerParams, AdjustTakerResult,
     ExactAdjustMakerParams, ExactAdjustTakerParams, ExactOpenMakerParams, ExactOpenTakerParams,
-    OpenMakerParams, OpenResult, OpenTakerParams,
 };
 pub use transactions::TxBuilder;
 pub use v1_trades::{
-    MaxTotalFee, V1_TRADE_DEADLINE, V1MakerAdjustment, V1MakerReplacement, V1TakerAdjustment,
-    V1TakerReplacement,
+    ExactMoveMakerParams, MaxTotalFee, V1_TRADE_DEADLINE, V1ClaimRelease, V1Collection,
+    V1MakerAdjustment, V1MakerReplacement, V1TakerAdjustment, V1TakerReplacement,
 };
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::network::{EthereumWallet, TxSigner};
-use alloy::primitives::{Address, Signature, U256, address};
+use alloy::primitives::{Address, Signature, address};
 use alloy::providers::Provider;
 
 use crate::errors::Result;
 use crate::hft::gas::GasLimitCache;
 use crate::hft::pipeline::{PipelineConfig, TxPipeline};
-use crate::hft::state_cache::{CachedBounds, CachedFees};
+use crate::hft::state_cache::CachedBounds;
 
 // ── Network constants ──────────────────────────────────────────────────
 
@@ -105,23 +101,20 @@ pub const ARBITRUM_USDC: Address = address!("af88d065e77c8cC2239327C5EDb3A432268
 /// Solady-style ERC20 with an open `mint`.
 pub const ARBITRUM_SEPOLIA_USDC: Address = address!("BEF280BefeE2Cb28c20D1E4Cc1da999B4DA0f1fD");
 
-/// The pre-`v1.0.0` `PerpFactory` on Arbitrum Sepolia, whose markets are
-/// hookless ([`Era::Legacy`]).
-pub const ARBITRUM_SEPOLIA_PERP_FACTORY: Address =
-    address!("a54F81e7BD5C0d52d6fdE2ba40d0B1123d53E7a7");
-
-/// The `PerpGuardHook` in every `v0.2.2-upgradeable` pool on Arbitrum One
-/// (the factory's `PERP_GUARD_HOOK()`).
-pub const ARBITRUM_V022_PERP_GUARD_HOOK: Address =
-    address!("561Ae0C8d4f3AeeaeB92Fa892281A4dA97De0AA0");
-
 /// The `v1.0.0` `PerpFactory` on Arbitrum One.
 pub const ARBITRUM_V1_PERP_FACTORY: Address = address!("1c4ad3b988d5643dE581d078abf515E77c185E18");
+
+/// The block that created [`ARBITRUM_V1_PERP_FACTORY`]: no `v1.0.0` market
+/// existed before it.
+pub const ARBITRUM_V1_PERP_FACTORY_BLOCK: u64 = 523_101_912;
 
 /// The `PerpGuardHook` in every `v1.0.0` pool on Arbitrum One (the
 /// factory's `PERP_GUARD_HOOK()`).
 pub const ARBITRUM_V1_PERP_GUARD_HOOK: Address =
     address!("63adaa672d90B91e361C3f52552ee885A6D6AaA0");
+
+/// The published `v1.0.0` Perp implementation on Arbitrum One.
+pub const ARBITRUM_V1_PERP_IMPL: Address = address!("173d6aEBdE31F2a330bdEB9a90E6cAcDea193b88");
 
 /// The `v1.0.0` `WithdrawalController` implementation on Arbitrum One, which
 /// every market's controller clones (the factory's
@@ -129,18 +122,20 @@ pub const ARBITRUM_V1_PERP_GUARD_HOOK: Address =
 pub const ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL: Address =
     address!("9E77b049B0C7320D80B86Cc2de4411CC016b00C4");
 
-/// The `PerpGuardHook` of the `v0.2.2-upgradeable` rehearsal factory
-/// (`0x4C9D…87e0`) on Arbitrum Sepolia.
-pub const ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK: Address =
-    address!("f03fF5e350EA455B452a83ef89a3bcbcD6F98aa0");
-
 /// The `v1.0.0` `PerpFactory` on Arbitrum Sepolia.
 pub const ARBITRUM_SEPOLIA_V1_PERP_FACTORY: Address =
     address!("FD7491670e03c522078448d87411091c23b757Fb");
 
+/// The block that created [`ARBITRUM_SEPOLIA_V1_PERP_FACTORY`].
+pub const ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK: u64 = 327_999_887;
+
 /// The `PerpGuardHook` in every `v1.0.0` pool on Arbitrum Sepolia.
 pub const ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK: Address =
     address!("9FCBEc9019d37780A0c21573cC4F556691252aA0");
+
+/// The published `v1.0.0` Perp implementation on Arbitrum Sepolia.
+pub const ARBITRUM_SEPOLIA_V1_PERP_IMPL: Address =
+    address!("A3b26624250922C3E274816779d26cFE308b7190");
 
 /// The `v1.0.0` `WithdrawalController` implementation on Arbitrum Sepolia.
 pub const ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL: Address =
@@ -173,38 +168,12 @@ const DEFAULT_GAS_TTL_MS: u64 = 2_000;
 /// see the gas-model follow-up.
 const DEFAULT_PRIORITY_FEE: u64 = 10_000_000;
 
-/// Maximum USDC approval amount (2^256 - 1).
-const MAX_APPROVAL: U256 = U256::MAX;
-
 // ── From impls for cache ↔ client type bridging ────────────────────────
-
-impl From<CachedFees> for Fees {
-    fn from(c: CachedFees) -> Self {
-        Self {
-            creator_fee: c.creator_fee,
-            insurance_fee: c.insurance_fee,
-            lp_fee: c.lp_fee,
-            liquidation_fee: c.liquidation_fee,
-        }
-    }
-}
-
-impl From<Fees> for CachedFees {
-    fn from(f: Fees) -> Self {
-        Self {
-            creator_fee: f.creator_fee,
-            insurance_fee: f.insurance_fee,
-            lp_fee: f.lp_fee,
-            liquidation_fee: f.liquidation_fee,
-        }
-    }
-}
 
 impl From<CachedBounds> for Bounds {
     fn from(c: CachedBounds) -> Self {
         Self {
             min_margin: c.min_margin,
-            min_taker_leverage: c.min_taker_leverage,
             max_taker_leverage: c.max_taker_leverage,
             liquidation_taker_ratio: c.liquidation_taker_ratio,
         }
@@ -215,7 +184,6 @@ impl From<Bounds> for CachedBounds {
     fn from(b: Bounds) -> Self {
         Self {
             min_margin: b.min_margin,
-            min_taker_leverage: b.min_taker_leverage,
             max_taker_leverage: b.max_taker_leverage,
             liquidation_taker_ratio: b.liquidation_taker_ratio,
         }

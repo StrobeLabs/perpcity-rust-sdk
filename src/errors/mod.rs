@@ -28,6 +28,8 @@ pub use validation::ValidationError;
 use alloy::primitives::FixedBytes;
 use thiserror::Error;
 
+use crate::transport::fault::is_execution_error;
+
 /// Central error type for the PerpCity SDK.
 ///
 /// Composed from per-module error types. Use `#[from]` conversions to
@@ -113,9 +115,8 @@ impl PerpCityError {
     /// particular is a caller sending faster than the chain confirms, which
     /// the next receipt fixes.
     ///
-    /// `BlockUnavailable` (a lagging replica briefly missing the pinned
-    /// header) and `StorageReadFailed` with a transport `source` are
-    /// stale-replica / network conditions — retryable. A
+    /// Missing head or pinned headers and transport failures without execution evidence
+    /// are retryable. A deterministic execution refusal stays permanent on each batch row. A
     /// `StorageReadFailed` without a source means the response had an
     /// unexpected shape, which retrying will not fix.
     ///
@@ -130,7 +131,7 @@ impl PerpCityError {
     /// [`RevertClass`] is [`Transient`](RevertClass::Transient): the
     /// `v1.0.0` `StaleBeaconIndex` (retry after a beacon update) and
     /// `DeadlineExpired` (retry with the call built again with a new
-    /// deadline; the same calldata fails again). A
+    /// deadline), or `ClaimNotReady` (retry when the challenge window ends). A
     /// [`BeaconFault`](RevertClass::BeaconFault) or a
     /// [`Hold`](RevertClass::Hold) is not: the same call fails until the
     /// beacon, the cap or the TVL changes; [`revert_class`](Self::revert_class)
@@ -147,12 +148,12 @@ impl PerpCityError {
                 | Self::Transaction(TransactionError::TooManyInFlight { .. })
                 | Self::Transaction(TransactionError::TakerNotClosed { .. })
                 | Self::Transaction(TransactionError::MakerNotClosed { .. })
-                | Self::Contract(ContractError::BlockUnavailable { .. })
-                | Self::Contract(ContractError::StorageReadFailed {
-                    source: Some(_),
-                    ..
-                })
-        ) || matches!(self, Self::Iris(e) if e.is_transient())
+                | Self::Contract(
+                    ContractError::BlockUnavailable { .. } | ContractError::HeadUnavailable
+                )
+        ) || matches!(self, Self::Contract(ContractError::StorageReadFailed { source: Some(e), .. })
+             if !e.as_error_resp().is_some_and(is_execution_error))
+            || matches!(self, Self::Iris(e) if e.is_transient())
             || matches!(self, Self::Transaction(TransactionError::ReplacementUnconfirmed { source, .. })
                 if source.as_deref().is_none_or(Self::is_transient))
             || self.revert_class().is_some_and(RevertClass::is_transient)
@@ -196,7 +197,8 @@ impl PerpCityError {
             Self::Transaction(e) => e.tx_hash(),
             Self::Contract(
                 ContractError::MinedEventMissing { tx_hash, .. }
-                | ContractError::MinedEventInvalid { tx_hash, .. },
+                | ContractError::MinedEventInvalid { tx_hash, .. }
+                | ContractError::MinedControllerUnread { tx_hash, .. },
             ) => Some(*tx_hash),
             _ => None,
         }
@@ -421,7 +423,7 @@ mod tests {
     fn is_revert_matches_by_selector() {
         use alloy::sol_types::SolError;
 
-        use crate::contracts::Perp;
+        use crate::contracts::v1::Perp;
 
         let revert = TransactionError::SimulationReverted {
             error_name: "NotLiquidatable".into(),
@@ -437,7 +439,7 @@ mod tests {
         assert!(!other.is_revert::<Perp::NotLiquidatable>());
     }
 
-    /// A simulation revert is transient only for the two v1 reverts that
+    /// A simulation revert is transient only for the v1 reverts that
     /// time fixes; a beacon fault and a TVL cap hold are not, and a mined
     /// revert has no class.
     #[test]
@@ -487,6 +489,13 @@ mod tests {
                 false,
             ),
         ];
+        assert!(
+            reverted::<v1::WithdrawalController::ClaimNotReady>("ClaimNotReady").is_transient()
+        );
+        assert!(
+            !reverted::<v1::WithdrawalController::ClaimNotPending>("ClaimNotPending")
+                .is_transient()
+        );
         for (err, class, transient) in &cases {
             assert_eq!(err.revert_class(), Some(*class), "{err}");
             assert_eq!(err.is_transient(), *transient, "{err}");

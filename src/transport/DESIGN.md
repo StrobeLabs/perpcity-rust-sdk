@@ -5,20 +5,19 @@ Up: the [root](../../DESIGN.md). Everything that talks to the chain,
 [`feeds`](../feeds/DESIGN.md), goes through here; [`errors`](../errors/DESIGN.md)
 is where a transport failure's meaning is decided.
 
+Identical log filters share the subscription on their WebSocket connection.
+A filter stays active until its last SDK listener is dropped, including
+when a market feed replaces its filter after a controller rotation.
+Each listener has its own Alloy receiver, so a market feed can detect
+when its subscriber has fallen behind.
+
 ## Purpose
 
-This module turns several RPC endpoints of varying health into one
-provider the rest of the crate can treat as reliable. It sends reads and
-signed raw transactions only, refuses every other request before it
-leaves, retries what is safe to retry,
-routes around endpoints that are failing, hedges reads that are worth
-racing, and reconnects the WebSocket the feeds live on. It is the layer
-where "the node did not answer" is turned into a decision rather than a
-panic.
-
-It is not where failures are named for the caller. The transport decides
-what to do with a request; `errors` decides what a failure means to a
-strategy.
+The transport combines RPC endpoints into one provider. It accepts allowlisted
+reads and single signed raw transactions, rejecting other requests before
+routing. It retries when safe, routes around failing endpoints, hedges reads
+when enabled, and reconnects the WebSocket used by feeds. The `errors`
+module classifies failures for callers.
 
 ## What matters
 
@@ -49,10 +48,9 @@ circuit breaker (closed, open, half-open with a probe), a latency EMA
 and a decaying error rate. Selection reads atomic mirrors of that state
 so that the steady state, all endpoints healthy, takes no lock.
 
-**Hedging trades rate limit for latency, and says so.** A hedged read
-fans out to several endpoints and takes the first answer, cancelling the
-rest. It is faster and costs more requests. It is a strategy the caller
-chooses, not a default.
+**Hedging is opt-in.** To reduce latency, a caller can send the same read
+to several endpoints. Each request counts against the rate limit. The
+transport takes the first answer and cancels the rest.
 
 **Costs are the provider's units.** Compute units, monthly allotments,
 per-subscription billing. A design that is correct but burns the
@@ -182,17 +180,17 @@ callers re-subscribe.
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
 | `ExecutionEvidence` (crate-private) | a recognized revert with optional data, an exceptional halt or gas exhaustion | `execution_evidence` reads the RPC error and its error envelopes | the simulation classifier and the transport classification of rate limits and override refusals |
-| [`HftTransport`](provider.rs#L599) | the provider's transport: many endpoints, one `tower::Service`; sends reads and single signed raw transactions, refuses every other request before routing | [`HftTransport::new`](provider.rs#L609) from a [`TransportConfig`](config.rs#L167) | [`ChainReader::new`](../client/DESIGN.md), [`ChainReader::arbitrum`](../client/DESIGN.md) and [`ChainReader::arbitrum_sepolia`](../client/DESIGN.md), which build the provider over it, so every read and send in the crate passes through it. The strategy layer builds one per process, and a second one for scans so their declines and timeouts never touch the trading endpoints' health. |
-| [`TransportConfig`](config.rs#L167), [`TransportConfigBuilder`](config.rs#L201) | the pools and their policies: shared, read and write pools; per-endpoint timeouts; the retry and breaker settings. [`build`](config.rs#L303) validates the configuration, and transport construction also checks the probe limit | the builder or a caller using the public fields | [`HftTransport::new`](provider.rs#L609). The strategy layer assembles one from its environment; the builder is where a keyed URL enters the crate. |
+| [`HftTransport`](provider.rs#L596) | the provider's transport: many endpoints, one `tower::Service`; sends reads and single signed raw transactions, refuses every other request before routing | [`HftTransport::new`](provider.rs#L606) from a [`TransportConfig`](config.rs#L167) | [`ChainReader::new`](../client/DESIGN.md), [`ChainReader::arbitrum`](../client/DESIGN.md) and [`ChainReader::arbitrum_sepolia`](../client/DESIGN.md), which build the provider over it, so every read and send in the crate passes through it. The strategy layer builds one per process, and a second one for scans so their declines and timeouts never touch the trading endpoints' health. |
+| [`TransportConfig`](config.rs#L167), [`TransportConfigBuilder`](config.rs#L201) | the pools and their policies: shared, read and write pools; per-endpoint timeouts; the retry and breaker settings. [`build`](config.rs#L303) validates the configuration, and transport construction also checks the probe limit | the builder or a caller using the public fields | [`HftTransport::new`](provider.rs#L606). The strategy layer assembles one from its environment; the builder is where a keyed URL enters the crate. |
 | [`Strategy`](config.rs#L53) | how a read is routed: round robin, latency-based, or hedged; a caller's choice | the caller | [`TransportConfigBuilder::strategy`](config.rs#L275). Hedging costs N requests per read, which is why it is a choice and not a default. |
 | [`ReadRetryConfig`](config.rs#L101) | what a read retries: no answer only, with backoff | the caller; `Default` is 2 retries | [`TransportConfigBuilder::read_retry`](config.rs#L287). |
 | [`WriteRetryConfig`](config.rs#L134) | what a single `eth_sendRawTransaction`, the only write the transport sends, retries: an error answer or no answer, the same bytes; every other write is refused before it is sent | the caller; `Default` is 3 retries | [`TransportConfigBuilder::write_retry`](config.rs#L293). |
 | [`CircuitBreakerConfig`](config.rs#L69) | when a breaker trips: failure threshold, cooldown, positive probe limit | the caller; `Default` is the trading defaults | [`TransportConfigBuilder::circuit_breaker`](config.rs#L281); [`EndpointHealth::new`](health.rs#L115), one breaker per endpoint. |
 | [`EndpointHealth`](health.rs#L78), [`ProbePermit`](provider.rs#L220), [`Reserved`](health.rs#L32) | one endpoint's health: breaker, latency EMA, decaying error rate, readable without a lock, a failure dated when it arrives; a bounded number of probes; a permit for one request | [`EndpointHealth::new`](health.rs#L115), one per endpoint in a pool | the transport pools select over the tracker. |
 | [`ProbeSlot`](health.rs#L51) | a single-use slot bound to its issuing tracker and recovery cycle | issued by `reserve` in `Reserved::Probe`. [`EndpointHealth::record_answered`](health.rs#L249), [`EndpointHealth::record_success`](health.rs#L271) and [`EndpointHealth::release_probe`](health.rs#L222) return a foreign slot to its caller | [`EndpointHealth::record_answered`](health.rs#L249), [`EndpointHealth::record_success`](health.rs#L271) and [`EndpointHealth::release_probe`](health.rs#L222) settle the slot on its issuing tracker. |
-| [`EndpointStatus`](health.rs#L99), [`CircuitState`](health.rs#L58) | one endpoint's health, read out | [`HftTransport::health_status`](provider.rs#L628) | nothing in the crate. The strategy layer's metrics, which is why it is a plain value and not a handle. |
-| [`WsManager`](ws.rs#L69) | the subscription side: one socket; reconnect with capped backoff; re-subscription is the caller's | [`WsManager::connect`](ws.rs#L94) with a [`ReconnectConfig`](ws.rs#L43) | [`MarketFeed::subscribe`](../feeds/DESIGN.md), [`BlockHeaderFeed::subscribe`](../feeds/DESIGN.md) and [`LiveTakerMarket::subscribe`](../feeds/DESIGN.md), each one subscription over it. The strategy layer holds one per process. |
-| [`ReconnectConfig`](ws.rs#L43) | the backoff: initial, maximum, multiplier, attempts | the caller; `Default` is capped exponential | [`WsManager::connect`](ws.rs#L94). |
+| [`EndpointStatus`](health.rs#L99), [`CircuitState`](health.rs#L58) | one endpoint's health, read out | [`HftTransport::health_status`](provider.rs#L624) | nothing in the crate. The strategy layer's metrics, which is why it is a plain value and not a handle. |
+| [`WsManager`](ws.rs#L147) | the subscription side: one socket; reconnect with capped backoff; re-subscription is the caller's | [`WsManager::connect`](ws.rs#L173) with a [`ReconnectConfig`](ws.rs#L46) | [`MarketFeed::subscribe`](../feeds/DESIGN.md), [`BlockHeaderFeed::subscribe`](../feeds/DESIGN.md) and [`LiveTakerMarket::subscribe`](../feeds/DESIGN.md), each one subscription over it. The strategy layer holds one per process. |
+| [`ReconnectConfig`](ws.rs#L46) | the backoff: initial, maximum, multiplier, attempts | the caller; `Default` is capped exponential | [`WsManager::connect`](ws.rs#L173). |
 
 For a pinned simulation, the transport logs host, port, method and error
 code at WARN for override refusals and at DEBUG for missing blocks.
@@ -290,8 +288,6 @@ trade is a setting a caller chose.
   reconciles it depends on the caller doing so.
 - **Two edges in health accounting and selection** are known to be
   slightly wrong (SDK #108); neither has bitten.
-- **Whether an endpoint serves `eth_getProof` is learned by failing**,
-  once per process, rather than recorded (SDK #116).
 - **The module doc still compares itself to the Zig SDK.** The comparison
   was true and is now history; the design should stand on its own
   reasons.

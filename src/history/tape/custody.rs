@@ -1,4 +1,5 @@
-//! Custody: who held each position, folded from the tape's transfers; and
+//! Custody: who held each position, folded from the tape's owner updates;
+//! and
 //! the wallet set a question is scoped to, which custody answers for.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 
-use crate::events::MarketEvent;
+use crate::events::{MarketEvent, V1Event};
 use crate::history::fold::Fold;
 
 use super::{ChainPoint, TapeEvent};
@@ -79,12 +80,12 @@ pub trait Positioned {
 }
 
 /// Who held each of a market's positions, over time: the custody
-/// timeline folded from a tape's [`MarketEvent::PositionTransferred`]
-/// events.
+/// timeline folded from a tape's ownership events.
 ///
-/// A mint is a transfer from the zero address and a burn (a full close,
-/// or a liquidation) is a transfer to it, so custody is `None` before a
-/// position's mint and after its burn.
+/// A position is not a token: it has one recorded owner, and the event
+/// is [`V1Event::PositionOwnerUpdated`], whose new owner is zero on a
+/// close and changes otherwise only through a backstop. Custody is `None`
+/// before a position opens and after it closes.
 ///
 /// ```
 /// use perpcity_sdk::history::OwnershipLog;
@@ -101,33 +102,47 @@ pub trait Positioned {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OwnershipLog {
     /// Position id → `(from this point on, this address holds it)`, in
-    /// chain order. The zero address marks a burn.
+    /// chain order. The zero address marks a close.
     spans: BTreeMap<U256, Vec<(ChainPoint, Address)>>,
 }
 
 impl Fold for OwnershipLog {
     fn apply(&mut self, event: &TapeEvent) {
-        if let MarketEvent::PositionTransferred { to, pos_id, .. } = event.event {
-            let timeline = self.spans.entry(pos_id).or_default();
-            let point = event.point();
-            debug_assert!(
-                timeline.last().is_none_or(|&(last, _)| last < point),
-                "tape out of chain order at {point:?}"
-            );
-            timeline.push((point, to));
-        }
+        let (pos_id, owner) = match event.event {
+            MarketEvent::V1(
+                V1Event::MakerOpened { pos_id, owner, .. }
+                | V1Event::TakerOpened { pos_id, owner, .. },
+            ) => (pos_id, owner),
+            MarketEvent::V1(V1Event::PositionOwnerUpdated {
+                pos_id, new_owner, ..
+            }) => (pos_id, new_owner),
+            _ => return,
+        };
+        self.record(pos_id, event.point(), owner);
     }
 
     fn combine(&mut self, later: Self) {
         for (pos_id, timeline) in later.spans {
-            self.spans.entry(pos_id).or_default().extend(timeline);
+            for (point, owner) in timeline {
+                self.record(pos_id, point, owner);
+            }
         }
     }
 }
 
 impl OwnershipLog {
-    /// Fold the custody timeline out of a tape's transfer events; other
-    /// events are skipped.
+    fn record(&mut self, pos_id: U256, point: ChainPoint, owner: Address) {
+        let timeline = self.spans.entry(pos_id).or_default();
+        if let Some(&(last, holder)) = timeline.last() {
+            debug_assert!(last < point, "tape out of chain order at {point:?}");
+            if holder == owner {
+                return;
+            }
+        }
+        timeline.push((point, owner));
+    }
+
+    /// Fold the custody timeline from position opens and owner updates.
     ///
     /// `events` must be in chain order, as every reader in this module
     /// returns them. The same as [`Fold::fold`], kept inherent so the fold
@@ -136,14 +151,17 @@ impl OwnershipLog {
         <Self as Fold>::fold(events)
     }
 
-    /// Who held `pos_id` at `at`: the recipient of its latest transfer at
-    /// or before that point. `None` before the mint, after the burn, or
-    /// for a position this tape never saw minted.
+    /// Who held `pos_id` at `at`: the new owner of its latest update at or
+    /// before that point, including the opening trade itself.
+    /// `None` when the tape holds no update of it at or before `at` (before
+    /// its open, or before the first update a tape that starts later saw)
+    /// and after its close.
     ///
     /// This is the attribution a measurement over past events wants: a
-    /// position handed between wallets mid-life has more than one owner,
-    /// and only a point-in-time read credits each event to the wallet
-    /// that held it then.
+    /// position backstopped mid-life has more than one owner, and only a
+    /// point-in-time read credits each event to the wallet that held it
+    /// then. A trade is its holder's, since the contract logs an owner
+    /// change after the trade that causes it.
     pub fn owner_at(&self, pos_id: U256, at: ChainPoint) -> Option<Address> {
         let timeline = self.spans.get(&pos_id)?;
         let held = timeline.partition_point(|&(point, _)| point <= at);
@@ -151,10 +169,10 @@ impl OwnershipLog {
         (!owner.is_zero()).then_some(*owner)
     }
 
-    /// The last wallet that held `pos_id`, ignoring its burn — the
+    /// The last wallet that held `pos_id`, ignoring its close — the
     /// position's final owner, for a caller that wants one address per
-    /// position rather than a timeline. `None` for a position this tape
-    /// never saw minted.
+    /// position rather than a timeline. `None` when the tape holds no
+    /// update naming an owner for it.
     pub fn latest_owner(&self, pos_id: U256) -> Option<Address> {
         self.spans
             .get(&pos_id)?
@@ -165,30 +183,31 @@ impl OwnershipLog {
     }
 
     /// Whether one of `wallets` held `pos_id` at `at`: the attribution of
-    /// an event to a scope. A position's mint lands before its opening
-    /// trade in the same transaction, so an open is its minter's.
+    /// an event to a scope. An opening trade is its holder's, though the
+    /// contract logs the owner after it.
     pub fn held_by_at(&self, pos_id: U256, wallets: &Wallets, at: ChainPoint) -> bool {
         self.owner_at(pos_id, at)
             .is_some_and(|holder| wallets.contains(holder))
     }
 
-    /// Who holds `pos_id` now: the recipient of its last transfer, `None`
-    /// once it is burned or if this tape never saw it minted. Unlike
-    /// [`latest_owner`](Self::latest_owner), a burn ends the holding.
+    /// Who holds `pos_id` now: the new owner of its last update, `None`
+    /// once it is closed or when the tape holds no update of it. Unlike
+    /// [`latest_owner`](Self::latest_owner), a close ends the holding.
     pub fn holder(&self, pos_id: U256) -> Option<Address> {
         let (_, holder) = self.spans.get(&pos_id)?.last()?;
         (!holder.is_zero()).then_some(*holder)
     }
 
-    /// Whether one of `wallets` holds `pos_id` now; false once it is burned.
+    /// Whether one of `wallets` holds `pos_id` now; false once it is closed.
     pub fn held_by(&self, pos_id: U256, wallets: &Wallets) -> bool {
         self.holder(pos_id)
             .is_some_and(|holder| wallets.contains(holder))
     }
 
-    /// Every transfer of `pos_id`, oldest first, as
-    /// `(point, new owner)`; the zero address ends the position.
-    pub fn transfers(&self, pos_id: U256) -> impl Iterator<Item = (ChainPoint, Address)> + '_ {
+    /// Every owner update of `pos_id`, oldest first, as
+    /// `(point, new owner)`: an open's point is its trade, and
+    /// the zero address ends the position.
+    pub fn owner_updates(&self, pos_id: U256) -> impl Iterator<Item = (ChainPoint, Address)> + '_ {
         self.spans.get(&pos_id).into_iter().flatten().copied()
     }
 
@@ -202,7 +221,7 @@ impl OwnershipLog {
         self.spans.len()
     }
 
-    /// Whether the tape held no position transfers at all.
+    /// Whether the tape held no owner updates at all.
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
@@ -211,6 +230,26 @@ impl OwnershipLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::test_support::tape::{assert_combine_law, price, row, swap};
+    use crate::units::{Funding, UsdcAtoms};
+
+    /// Position `pos`'s owner moving from `old_owner` to `new_owner` in
+    /// `block`.
+    fn update(block: u64, pos: u64, old_owner: Address, new_owner: Address) -> TapeEvent {
+        TapeEvent {
+            emitter: Address::ZERO,
+            block_number: block,
+            block_hash: Default::default(),
+            log_index: 0,
+            timestamp: block,
+            tx_hash: Default::default(),
+            event: MarketEvent::V1(V1Event::PositionOwnerUpdated {
+                pos_id: U256::from(pos),
+                old_owner,
+                new_owner,
+            }),
+        }
+    }
 
     #[test]
     fn a_wallet_set_is_a_set() {
@@ -228,37 +267,82 @@ mod tests {
         assert!(Wallets::default().is_empty());
     }
 
-    /// A burn ends a holding: the position's final owner is still named,
+    /// A close ends a holding: the position's final owner is still named,
     /// but nobody holds it now.
     #[test]
-    fn a_burned_position_has_a_final_owner_and_no_holder() {
+    fn a_closed_position_has_a_final_owner_and_no_holder() {
         let a = Address::repeat_byte(0x0A);
         let pos = U256::from(7);
-        let transfer = |block, from, to| TapeEvent {
-            block_number: block,
-            block_hash: Default::default(),
-            log_index: 0,
-            timestamp: block,
-            tx_hash: Default::default(),
-            event: MarketEvent::PositionTransferred {
-                from,
-                to,
-                pos_id: pos,
-            },
-        };
-        let minted = OwnershipLog::fold(&[transfer(1, Address::ZERO, a)]);
-        assert_eq!(minted.holder(pos), Some(a));
-        assert!(minted.held_by(pos, &Wallets::one(a)));
+        let opened = OwnershipLog::fold(&[update(1, 7, Address::ZERO, a)]);
+        assert_eq!(opened.holder(pos), Some(a));
+        assert!(opened.held_by(pos, &Wallets::one(a)));
 
-        let burned =
-            OwnershipLog::fold(&[transfer(1, Address::ZERO, a), transfer(2, a, Address::ZERO)]);
+        let closed = OwnershipLog::fold(&[
+            update(1, 7, Address::ZERO, a),
+            update(2, 7, a, Address::ZERO),
+        ]);
         assert_eq!(
-            burned.latest_owner(pos),
+            closed.latest_owner(pos),
             Some(a),
             "the final owner, for attribution"
         );
-        assert_eq!(burned.holder(pos), None, "held by nobody now");
-        assert!(!burned.held_by(pos, &Wallets::one(a)));
-        assert_eq!(burned.holder(U256::from(8)), None, "never minted");
+        assert_eq!(closed.holder(pos), None, "held by nobody now");
+        assert!(!closed.held_by(pos, &Wallets::one(a)));
+        assert_eq!(closed.holder(U256::from(8)), None, "never opened");
+    }
+
+    /// The contract logs an open's owner after the opening trade in the
+    /// same transaction; the trade is still the holder's.
+    #[test]
+    fn an_opening_trade_is_its_holders() {
+        let a = Address::repeat_byte(0x0A);
+        let pos = U256::from(7);
+        let mut open = update(5, 7, Address::ZERO, a);
+        open.log_index = 3;
+        let trade = row(
+            5,
+            2,
+            MarketEvent::V1(V1Event::TakerOpened {
+                pos_id: pos,
+                owner: a,
+                margin: UsdcAtoms::new(200_000),
+                swap: swap(1, price(1), 0),
+                last_cuml_funding: Funding::ZERO,
+            }),
+        );
+        let point = trade.point();
+        let tape = [trade, open];
+        let custody = OwnershipLog::fold(&tape);
+        assert!(custody.held_by_at(pos, &Wallets::one(a), point));
+        assert_eq!(
+            custody.owner_at(
+                pos,
+                ChainPoint {
+                    block: 5,
+                    log_index: 1
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            custody.owner_updates(pos).collect::<Vec<_>>(),
+            vec![(point, a)]
+        );
+        assert_combine_law(OwnershipLog::default(), &tape);
+        assert_eq!(OwnershipLog::fold(&tape[1..]).owner_at(pos, point), None);
+    }
+
+    /// Custody folded over a tape cut anywhere is the combination of the
+    /// two segments' folds.
+    #[test]
+    fn custody_combines_to_the_one_pass_fold_at_every_cut() {
+        let (a, b) = (Address::repeat_byte(0x0A), Address::repeat_byte(0x0B));
+        let tape = [
+            update(1, 7, Address::ZERO, a),
+            update(2, 8, Address::ZERO, b),
+            update(3, 7, a, b),
+            update(4, 7, b, Address::ZERO),
+        ];
+        assert_combine_law(OwnershipLog::default(), &tape);
     }
 }

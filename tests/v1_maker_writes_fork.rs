@@ -17,14 +17,13 @@ use perpcity_sdk::contracts::v1::{
 use perpcity_sdk::events::receipt::MakerExit;
 use perpcity_sdk::math::liquidity::band_amounts;
 use perpcity_sdk::{
-    ChainReader, ContractError, Era, ExactAdjustMakerParams, ExactOpenMakerParams, HftTransport,
+    ChainReader, ExactAdjustMakerParams, ExactOpenMakerParams, HftTransport, IPoolManagerState,
     LDelta, LUnits, MakerBand, PerSide, PerpAtoms, PerpCityError, PerpClient, TickRange,
     TransactionError, TransportConfig, Urgency, UsdcAtoms, UsdcDelta, V1MakerAdjustment,
-    V1MakerReplacement, ValidationError, band_capacity_x64,
+    V1MakerReplacement, band_capacity_x64,
 };
 use serde_json::Value;
 use tokio::time::sleep;
-use tracing::instrument::WithSubscriber;
 
 use v1_fork::{SepoliaFork, V1Fork};
 
@@ -154,7 +153,6 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
 
     let client = PerpClient::new(chain.market(perp), w.signer.clone());
     client.sync_nonce().await.unwrap();
-    assert_eq!(client.market().era().await.unwrap(), Era::V1);
     chain.refresh_gas().await.unwrap();
 
     let cases: Vec<Value> =
@@ -211,7 +209,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
         let before = wall_secs();
         chain.refresh_gas().await.unwrap();
         let opened = client
-            .open_maker_v1(&params, Urgency::Normal)
+            .open_maker(client.address(), &params, Urgency::Normal)
             .await
             .unwrap();
         let after = wall_secs();
@@ -233,7 +231,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     let params = open_params(38_400, 38_700, 200_000_000);
     chain.refresh_gas().await.unwrap();
     let opened = client
-        .open_maker_v1(&params, Urgency::Normal)
+        .open_maker(client.address(), &params, Urgency::Normal)
         .await
         .unwrap();
     observe(&w, opened.tx_hash, "maker-open-below-price").await;
@@ -246,10 +244,8 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     };
     let before = wall_secs();
     chain.refresh_gas().await.unwrap();
-    let V1MakerAdjustment::Adjusted(adjusted) = client
-        .adjust_maker_v1(&adjust, Urgency::Normal)
-        .await
-        .unwrap()
+    let V1MakerAdjustment::Adjusted(adjusted) =
+        client.adjust_maker(&adjust, Urgency::Normal).await.unwrap()
     else {
         panic!("partial removal must emit MakerAdjusted");
     };
@@ -263,7 +259,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     chain.refresh_gas().await.unwrap();
     let before = wall_secs();
     let MakerExit::Closed(closed) = client
-        .close_maker_v1(opened.pos_id, Urgency::Normal)
+        .close_maker(opened.pos_id, Urgency::Normal)
         .await
         .unwrap()
     else {
@@ -282,7 +278,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
 
     let V1MakerReplacement::Adjustment(V1MakerAdjustment::Exit(MakerExit::Closed(original))) =
         client
-            .replace_v1_maker(closed.tx_hash, Urgency::High)
+            .replace_maker(closed.tx_hash, Urgency::High)
             .await
             .unwrap()
     else {
@@ -293,12 +289,12 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     // A full removal that also withdraws margin.
     chain.refresh_gas().await.unwrap();
     let below = client
-        .open_maker_v1(&params, Urgency::Normal)
+        .open_maker(client.address(), &params, Urgency::Normal)
         .await
         .unwrap();
     chain.refresh_gas().await.unwrap();
     let V1MakerAdjustment::Exit(MakerExit::Closed(withdrawn)) = client
-        .adjust_maker_v1(
+        .adjust_maker(
             &ExactAdjustMakerParams {
                 pos_id: below.pos_id,
                 margin_delta: UsdcDelta::new(-10_000_000),
@@ -318,7 +314,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
 
     chain.refresh_gas().await.unwrap();
     let MakerExit::Converted(converted) = client
-        .close_maker_v1(U256::ONE, Urgency::Normal)
+        .close_maker(U256::ONE, Urgency::Normal)
         .await
         .unwrap()
     else {
@@ -345,16 +341,13 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     assert_eq!(interest.short, PerpAtoms::ZERO);
     let nonce = w.provider.get_transaction_count(w.me).await.unwrap();
 
-    let error = residual
-        .close_maker_v1(id, Urgency::Normal)
-        .await
-        .unwrap_err();
+    let error = residual.close_maker(id, Urgency::Normal).await.unwrap_err();
     assert!(
-        matches!(error, PerpCityError::Validation(ValidationError::ShortCloseCapacityExceeded { interest, last_maker: true }) if interest > 0),
+        matches!(&error, PerpCityError::Transaction(inner) if inner.is_revert::<Perp::ShortCloseCapacityExceeded>()),
         "{error}"
     );
     let error = residual
-        .adjust_maker_v1(
+        .adjust_maker(
             &ExactAdjustMakerParams {
                 pos_id: id,
                 liquidity_delta: band.liquidity.negated().unwrap(),
@@ -365,13 +358,7 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            error,
-            PerpCityError::Validation(ValidationError::ShortCloseCapacityExceeded {
-                last_maker: true,
-                ..
-            })
-        ),
+        matches!(&error, PerpCityError::Transaction(inner) if inner.is_revert::<Perp::ShortCloseCapacityExceeded>()),
         "{error}"
     );
 
@@ -408,20 +395,6 @@ async fn v1_maker_writes_on_a_sepolia_fork() {
     );
     assert_eq!(data.as_ref(), Perp::ShortCloseCapacityExceeded::SELECTOR);
     println!("last maker with short residual: {data} equals F0");
-    let err = residual
-        .transfer_position(Address::with_last_byte(1), id, Urgency::Normal)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            PerpCityError::Contract(ContractError::UnsupportedEra {
-                era: Era::V1,
-                operation: "transfer_position"
-            })
-        ),
-        "{err}"
-    );
     assert_eq!(w.provider.get_transaction_count(w.me).await.unwrap(), nonce);
 
     // Backstops use raw calls to measure the selectors used by the gas cache.
@@ -610,25 +583,50 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     let price = at.pool_sqrt_price().await.unwrap();
     let band_a = at.maker_band(maker_a).await.unwrap().unwrap();
     assert!(at.maker_liquidity().await.unwrap() > U256::from(band_a.liquidity.units()));
+
+    let excess = LUnits::new(band_a.liquidity.units() + 1).negated().unwrap();
+    let over_removal = removal(maker_a, 0, excess);
+    let before = nonce().await;
+    assert_eq!(
+        revert_selector(
+            &w,
+            raw.adjustMaker(raw_removal(&over_removal, w.deadline().await))
+        )
+        .await,
+        IPoolManagerState::SafeCastOverflow::SELECTOR
+    );
+    let error = client
+        .adjust_maker(&over_removal, Urgency::Normal)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PerpCityError::Transaction(inner @ TransactionError::SimulationReverted { error_name, .. })
+                if inner.is_revert::<IPoolManagerState::SafeCastOverflow>() && error_name == "SafeCastOverflow"
+        ),
+        "{error}"
+    );
+    assert!(!error.is_transient());
+    assert_eq!(nonce().await, before, "nothing sent");
+
     let part = band_capacity_x64(
         price,
         &MakerBand::new(band_a.range, LUnits::new(100_000_000)),
     )
     .unwrap();
-    assert_ne!(part.short & U256::from(u64::MAX), U256::ZERO, "a fraction");
-    let boundary = x64(interest.long) + part.short;
+    assert_ne!(part.long & U256::from(u64::MAX), U256::ZERO, "a fraction");
+    let boundary = x64(interest.long) + part.long;
     assert!(boundary < saved.long);
     let partial = removal(maker_a, 0, LDelta::new(-100_000_000));
     set_depth(&w, perp, PerSide::new(boundary - U256::ONE, saved.short)).await;
     let before = nonce().await;
     let error = client
-        .adjust_maker_v1(&partial, Urgency::Normal)
+        .adjust_maker(&partial, Urgency::Normal)
         .await
         .unwrap_err();
     assert!(
-        matches!(error, PerpCityError::Validation(ValidationError::LongCloseCapacityExceeded {
-            interest: refused, last_maker: false,
-        }) if refused == interest.long.atoms()),
+        matches!(&error, PerpCityError::Transaction(inner) if inner.is_revert::<Perp::LongCloseCapacityExceeded>()),
         "{error}"
     );
     assert_eq!(
@@ -642,20 +640,13 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     assert_eq!(nonce().await, before, "nothing sent");
     set_depth(&w, perp, PerSide::new(boundary, saved.short)).await;
     chain.refresh_gas().await.unwrap();
-    let warnings = v1_fork::MakerWarnings::default();
     let V1MakerAdjustment::Adjusted(adjusted) = client
-        .adjust_maker_v1(&partial, Urgency::Normal)
-        .with_subscriber(warnings.clone())
+        .adjust_maker(&partial, Urgency::Normal)
         .await
         .unwrap()
     else {
         panic!("a partial removal stays a maker");
     };
-    assert_eq!(
-        warnings.count(),
-        0,
-        "the SDK's own check accepts the boundary; the contract did not overrule it"
-    );
     observe(&w, adjusted.tx_hash, "maker-partial-removal-with-oi").await;
     let depth = raw.physicalCloseCapacity().call().await.unwrap();
     assert_eq!(
@@ -668,10 +659,10 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     // ── The residual check after a failing margin check ─────────────
     let (interest, band_b, whole_b, residual_b) = full_removal(&client, maker_b).await;
     assert!(residual_b < 0, "the taker's buy left maker B short");
-    let long_fits = x64(interest.long) + whole_b.short;
+    let long_fits = x64(interest.long) + whole_b.long;
     let short_boundary = x64(PerpAtoms::new(
         interest.short.atoms() + residual_b.unsigned_abs(),
-    )) + whole_b.long;
+    )) + whole_b.short;
     set_depth(
         &w,
         perp,
@@ -706,7 +697,7 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     );
     let before = nonce().await;
     let error = client
-        .adjust_maker_v1(&starved, Urgency::Normal)
+        .adjust_maker(&starved, Urgency::Normal)
         .await
         .unwrap_err();
     assert!(
@@ -714,13 +705,11 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
         "the contract's first failure, not the residual's: {error}"
     );
     let error = client
-        .adjust_maker_v1(&unstarved, Urgency::Normal)
+        .adjust_maker(&unstarved, Urgency::Normal)
         .await
         .unwrap_err();
     assert!(
-        matches!(error, PerpCityError::Validation(ValidationError::ShortCloseCapacityExceeded {
-            interest: refused, last_maker: false,
-        }) if refused == interest.short.atoms() + residual_b.unsigned_abs()),
+        matches!(&error, PerpCityError::Transaction(inner) if inner.is_revert::<Perp::ShortCloseCapacityExceeded>()),
         "{error}"
     );
     assert_eq!(nonce().await, before, "nothing sent");
@@ -730,8 +719,8 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     let (interest, band_a, whole_a, residual_a) = full_removal(&client, maker_a).await;
     assert!(residual_a < 0, "the taker's buy left maker A short");
     let converted = interest.short.atoms() + residual_a.unsigned_abs();
-    let long_fits = x64(interest.long) + whole_a.short;
-    let short_boundary = x64(PerpAtoms::new(converted)) + whole_a.long;
+    let long_fits = x64(interest.long) + whole_a.long;
+    let short_boundary = x64(PerpAtoms::new(converted)) + whole_a.short;
     set_depth(
         &w,
         perp,
@@ -740,13 +729,11 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     .await;
     let before = nonce().await;
     let error = client
-        .close_maker_v1(maker_a, Urgency::Normal)
+        .close_maker(maker_a, Urgency::Normal)
         .await
         .unwrap_err();
     assert!(
-        matches!(error, PerpCityError::Validation(ValidationError::ShortCloseCapacityExceeded {
-            interest: refused, last_maker: false,
-        }) if refused == converted),
+        matches!(&error, PerpCityError::Transaction(inner) if inner.is_revert::<Perp::ShortCloseCapacityExceeded>()),
         "{error}"
     );
     let close = removal(maker_a, 0, band_a.liquidity.negated().unwrap());
@@ -757,20 +744,11 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     assert_eq!(nonce().await, before, "nothing sent");
     set_depth(&w, perp, PerSide::new(long_fits, short_boundary)).await;
     chain.refresh_gas().await.unwrap();
-    let warnings = v1_fork::MakerWarnings::default();
-    let MakerExit::Converted(conversion) = client
-        .close_maker_v1(maker_a, Urgency::Normal)
-        .with_subscriber(warnings.clone())
-        .await
-        .unwrap()
+    let MakerExit::Converted(conversion) =
+        client.close_maker(maker_a, Urgency::Normal).await.unwrap()
     else {
         panic!("maker A converts its residual");
     };
-    assert_eq!(
-        warnings.count(),
-        0,
-        "the SDK's own check accepts the boundary; the contract did not overrule it"
-    );
     observe(&w, conversion.tx_hash, "maker-convert-with-oi").await;
     let oi = raw.openInterest().call().await.unwrap();
     assert_eq!(oi.short, converted);
@@ -790,7 +768,11 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
         .unwrap();
     chain.refresh_gas().await.unwrap();
     let error = client
-        .open_maker_v1(&open_params(38_700, 39_540, 50_000_000), Urgency::Normal)
+        .open_maker(
+            client.address(),
+            &open_params(38_700, 39_540, 50_000_000),
+            Urgency::Normal,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -814,7 +796,7 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     // The receipt timeout outlived the gas cache.
     chain.refresh_gas().await.unwrap();
     let replaced_at = wall_secs();
-    let (replaced, _) = tokio::join!(client.replace_v1_maker(stuck, Urgency::High), async {
+    let (replaced, _) = tokio::join!(client.replace_maker(stuck, Urgency::High), async {
         sleep(Duration::from_secs(3)).await;
         let _: Value = w.provider.raw_request("evm_mine".into(), ()).await.unwrap();
     });
@@ -879,8 +861,7 @@ async fn v1_maker_close_depth_on_a_sepolia_fork() {
     let escrowed = w.usdc_balance(controller).await;
     let held = w.usdc_balance(w.me).await;
     chain.refresh_gas().await.unwrap();
-    let MakerExit::Closed(closed) = closer.close_maker_v1(last, Urgency::Normal).await.unwrap()
-    else {
+    let MakerExit::Closed(closed) = closer.close_maker(last, Urgency::Normal).await.unwrap() else {
         panic!("the last maker with no residual closes");
     };
     observe(&w, closed.tx_hash, "maker-close-last-claim").await;

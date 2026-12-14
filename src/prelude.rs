@@ -12,15 +12,13 @@
 //! (`GasLimits`, `Urgency`), the event vocabulary and the feed that
 //! streams it (`MarketEvent`, `decode_log`, `MarketFeed`, ...), the
 //! client-facing params/result types
-//! (`OpenTakerParams`, `OpenResult`, `SolvencyState`, ...), a position's stored
-//! row (`PositionRow`, `StoredMarginRatios`), the maker-equity types
-//! (`MakerEquityBreakdown`, `MakerState`, ...), the market's margin-ratio
+//! (`ExactOpenTakerParams`, `ExactOpenMakerParams`, `SolvencyState`, ...),
+//! a position's stored row (`PositionRow`), the market's margin-ratio
 //! thresholds (`MarginRatios`, `MarginRatioTriple`), liquidity sizing
-//! (`estimate_liquidity`, `liquidity_for_target_ratio`,
-//! `amounts_for_liquidity`), a maker's geometry (`TickRange`,
+//! (`estimate_liquidity`, `amounts_for_liquidity`), a maker's geometry (`TickRange`,
 //! `MakerBand`), taker capacity (`Side`, `Capacity`, `MarketCapacity`,
 //! `band_capacity`, `liquidity_for_capacity`), the
-//! contract's mark (`Mark`, `Emas`, `fair_price`, `fair_price_f64`), the
+//! contract's mark (`Mark`, `Emas`), the
 //! units every exact figure is denominated in (`UsdcAtoms`, `UsdcDelta`,
 //! `PerpAtoms`, `PerpDelta`, `Price`, `SqrtPrice`), and tick/price
 //! conversion (`price_to_tick`, `tick_to_price`, ...).
@@ -33,25 +31,21 @@
 #[doc(no_inline)]
 pub use crate::{
     ARBITRUM_CHAIN_ID, ARBITRUM_POOL_MANAGER, ARBITRUM_SEPOLIA_CHAIN_ID,
-    ARBITRUM_SEPOLIA_PERP_FACTORY, ARBITRUM_SEPOLIA_POOL_MANAGER, ARBITRUM_SEPOLIA_USDC,
-    ARBITRUM_SEPOLIA_V1_PERP_FACTORY, ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
-    ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_SEPOLIA_V022_PERP_GUARD_HOOK,
-    ARBITRUM_USDC, ARBITRUM_V1_PERP_FACTORY, ARBITRUM_V1_PERP_GUARD_HOOK,
-    ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_V022_PERP_GUARD_HOOK, AccrualInputs,
-    AccruedMakerSnapshot, AdjustMakerParams, AdjustMakerResult, AdjustTakerParams,
-    AdjustTakerResult, BlockContext, BlockHeaderFeed, Bounds, Capacity, ChainDeployments,
-    ChainReader, ContractError, Earnings, Emas, Era, ExactAdjustMakerParams,
-    ExactAdjustTakerParams, ExactOpenMakerParams, ExactOpenTakerParams, Factor, FeeGrowth, Fees,
-    Funding, FundingPerSqrtPrice, FundingRate, GasLimits, HftTransport, LDelta, LUnits,
-    LiquidationPrices, LiveTakerMarket, LiveTakerMarketPublisher, MAX_ROW_BATCH, MakerBand,
-    MakerEquityBreakdown, MakerEquityKind, MakerEquityOutcome, MakerMarketSnapshot, MakerState,
-    MarginRatioTriple, MarginRatios, Mark, MarketCapacity, MarketConfig, MarketEvent, MarketFeed,
-    MarketReader, MarketSnapshot, OpenInterest, OpenMakerParams, OpenResult, OpenTakerParams,
-    PerSide, PerpAtoms, PerpCityError, PerpClient, PerpDelta, PositionRow, Price, Ratio, Result,
-    RevertClass, RowOutcome, Share, Side, SolvencyState, SqrtPrice, StateAt, StoredMarginRatios,
-    TickFunding, TickRange, TransactionError, TransportConfig, TxBuilder, Urgency, UsdcAtoms,
-    UsdcDelta, UtilizationRate, ValidationError, align_tick_down, align_tick_up,
-    amounts_for_liquidity, band_capacity, decode_log, estimate_liquidity, fair_price,
-    fair_price_f64, get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio, liquidity_for_capacity,
-    liquidity_for_target_ratio, margin_for_liquidity, price_to_tick, tick_to_price,
+    ARBITRUM_SEPOLIA_POOL_MANAGER, ARBITRUM_SEPOLIA_USDC, ARBITRUM_SEPOLIA_V1_PERP_FACTORY,
+    ARBITRUM_SEPOLIA_V1_PERP_FACTORY_BLOCK, ARBITRUM_SEPOLIA_V1_PERP_GUARD_HOOK,
+    ARBITRUM_SEPOLIA_V1_PERP_IMPL, ARBITRUM_SEPOLIA_V1_WITHDRAWAL_CONTROLLER_IMPL, ARBITRUM_USDC,
+    ARBITRUM_V1_PERP_FACTORY, ARBITRUM_V1_PERP_FACTORY_BLOCK, ARBITRUM_V1_PERP_GUARD_HOOK,
+    ARBITRUM_V1_PERP_IMPL, ARBITRUM_V1_WITHDRAWAL_CONTROLLER_IMPL, BlockContext, BlockHeaderFeed,
+    Bounds, Capacity, ChainDeployments, ChainReader, ContractError, Earnings, Emas,
+    ExactAdjustMakerParams, ExactAdjustTakerParams, ExactOpenMakerParams, ExactOpenTakerParams,
+    Factor, FeeGrowth, Fees, Funding, FundingRate, GasLimits, HftTransport, LDelta, LUnits,
+    LiveTakerMarket, LiveTakerMarketPublisher, MAX_ROW_BATCH, MakerBand, MarginRatioTriple,
+    MarginRatios, Mark, MarketCapacity, MarketConfig, MarketEvent, MarketFeed, MarketReader,
+    MarketSnapshot, OpenInterest, PerSide, PerpAtoms, PerpCityError, PerpClient, PerpDelta,
+    PositionRow, Price, Ratio, Result, RevertClass, RowOutcome, Share, Side, SolvencyState,
+    SqrtPrice, StateAt, TickRange, TransactionError, TransportConfig, TxBuilder, Urgency,
+    UsdcAtoms, UsdcDelta, UtilizationRate, ValidationError, align_tick_down, align_tick_up,
+    amounts_for_liquidity, band_capacity, decode_log, estimate_liquidity, get_sqrt_ratio_at_tick,
+    get_tick_at_sqrt_ratio, liquidity_for_capacity, margin_for_liquidity, price_to_tick,
+    tick_to_price,
 };

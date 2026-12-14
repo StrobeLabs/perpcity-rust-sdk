@@ -14,8 +14,6 @@
 
 use std::time::Duration;
 
-use alloy::contract::Error as CallError;
-use alloy::eips::BlockId;
 use alloy::network::TransactionBuilder;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::Provider;
@@ -23,18 +21,13 @@ use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use alloy::transports::TransportError;
 
 use crate::constants::{RECEIPT_POLL_INTERVAL, RECEIPT_TIMEOUT};
-use crate::errors::{
-    ContractError, PerpCityError, Result, TransactionError, ValidationError, decode,
-};
+use crate::errors::{Result, TransactionError, ValidationError, decode};
 use crate::hft::gas::{Urgency, is_out_of_gas};
 use crate::hft::pipeline::TxRequest;
-use crate::transport::fault::{
-    ExecutionEvidence, execution_evidence, is_execution_error, lacks_block, state_pruned,
-};
+use crate::transport::fault::{ExecutionEvidence, execution_evidence};
 
 use super::PerpClient;
 use super::chain::NextBlock;
-use super::queries::Era;
 
 /// Delay before the first receipt poll — a just-broadcast transaction
 /// rarely has a receipt sooner, so an earlier poll is a wasted call.
@@ -54,16 +47,9 @@ pub struct TxBuilder<'a> {
     value: u128,
     gas_limit: Option<u64>,
     urgency: Urgency,
-    market_era: Option<Era>,
 }
 
 impl<'a> TxBuilder<'a> {
-    /// Use the market era already verified by the caller.
-    pub(super) fn with_market_era(mut self, era: impl Into<Option<Era>>) -> Self {
-        self.market_era = era.into();
-        self
-    }
-
     /// Attach ETH value to the transaction.
     pub fn with_value(mut self, value: u128) -> Self {
         self.value = value;
@@ -101,14 +87,11 @@ impl<'a> TxBuilder<'a> {
     /// explicit `gas_limit` skips only the estimation — the `eth_call`
     /// preflight still runs so reverts decode into typed errors.
     ///
-    /// Only a confirmed `v0.2.2` market uses the ordinary simulation.
-    /// Other targets use the head hash with overrides for the next block's
-    /// number and time. Without a known era, read the target's pool key.
+    /// The simulation is pinned: the head hash with overrides for the next
+    /// block's number and time, since a trade in a new second accrues.
     ///
     /// # Errors
     ///
-    /// - The era read's failure: no answer from the node is
-    ///   [`PerpCityError::Rpc`] (transient).
     /// - [`TransactionError::SimulationReverted`] for a decoded revert, and
     ///   [`TransactionError::SimulationFailed`] for the node's execution
     ///   failure without revert data.
@@ -168,30 +151,6 @@ impl<'a> TxBuilder<'a> {
             }
             .into());
         }
-        let chain = self.client.chain();
-        let era = match self.market_era {
-            Some(era) => Some(era),
-            None => match chain.market(self.to).era_at(BlockId::latest()).await {
-                Ok(era) => Some(era),
-                Err(PerpCityError::Abi(CallError::TransportError(error))) => {
-                    if !error.as_error_resp().is_some_and(|resp| {
-                        is_execution_error(resp)
-                            || lacks_block(&resp.message)
-                            || state_pruned(&resp.message)
-                    }) {
-                        return Err(error.into());
-                    }
-                    None
-                }
-                Err(
-                    PerpCityError::Abi(_)
-                    | PerpCityError::Contract(ContractError::UnknownBuild { .. }),
-                ) => None,
-                Err(error) => return Err(error),
-            },
-        };
-        let pinned = era != Some(Era::Upgradeable);
-
         // Simulate + resolve gas limit. An explicit gas_limit skips only the
         // estimation: the preflight still runs so a would-be revert is
         // decoded before broadcast instead of burning the pinned gas.
@@ -207,14 +166,14 @@ impl<'a> TxBuilder<'a> {
                         &self.calldata,
                         self.value,
                         limit,
-                        pinned,
+                        true,
                     )
                     .await?;
                 limit
             }
             None => {
                 self.client
-                    .simulate(self.to, &self.calldata, self.value, now, pinned)
+                    .simulate(self.to, &self.calldata, self.value, now)
                     .await?
             }
         };
@@ -458,7 +417,6 @@ impl PerpClient {
             value: 0,
             gas_limit: None,
             urgency: Urgency::Normal,
-            market_era: None,
         }
     }
 
@@ -466,7 +424,7 @@ impl PerpClient {
     /// [`RECEIPT_POLL_INTERVAL`] for up to [`RECEIPT_TIMEOUT`].
     ///
     /// Use it to resolve a send whose outcome is unknown, with the hash from
-    /// [`PerpCityError::tx_hash`]. On timeout it returns
+    /// [`PerpCityError::tx_hash`](crate::errors::PerpCityError::tx_hash). On timeout it returns
     /// [`TransactionError::ReceiptTimeout`] for the same hash, so the call can
     /// repeat. A receipt the node gives for another hash is a failed poll.
     /// For one look-up with no wait, use
@@ -484,16 +442,9 @@ impl PerpClient {
     }
 
     /// Resolve the gas limit by estimating it or preflighting a cached
-    /// limit. A pinned preflight can re-estimate at the same hash when
-    /// the capped call leaves the required gas in doubt.
-    async fn simulate(
-        &self,
-        to: Address,
-        calldata: &Bytes,
-        value: u128,
-        now: u64,
-        pinned: bool,
-    ) -> Result<u64> {
+    /// limit, in the next block. The preflight re-estimates at the same
+    /// hash when the capped call leaves the required gas in doubt.
+    async fn simulate(&self, to: Address, calldata: &Bytes, value: u128, now: u64) -> Result<u64> {
         let selector: Option<[u8; 4]> = calldata.get(..4).map(|bytes| bytes.try_into().unwrap());
         let cached = selector.and_then(|selector| {
             let cache = self.gas_limit_cache.lock().unwrap();
@@ -502,11 +453,10 @@ impl PerpClient {
                 .map(|limit| (limit, cache.preflight_limit(limit)))
         });
         let chain = self.chain();
-        let simulate = |next: Option<NextBlock>| async move {
+        let simulate = |next: NextBlock| async move {
             if let Some((limit, cap)) = cached {
-                let cap = if next.is_some() { cap } else { limit };
                 let tx = preflight_request(self.address, to, calldata, value, Some(cap));
-                match chain.call_in(tx, next).await {
+                match chain.call_in(tx, Some(next)).await {
                     Ok(()) => return Ok((limit, false)),
                     Err(error) => {
                         let (failure, cap_failure) = simulation_failure(&error, "eth_call", true);
@@ -531,11 +481,7 @@ impl PerpClient {
                 .map_err(|error| classify_simulation_failure(&error, "eth_estimateGas"))
         };
 
-        let (limit, estimated) = if pinned {
-            chain.in_next_block(|next| simulate(Some(next))).await
-        } else {
-            simulate(None).await
-        }?;
+        let (limit, estimated) = chain.in_next_block(simulate).await?;
 
         if !estimated {
             return Ok(limit);
@@ -630,7 +576,6 @@ pub(super) fn simulation_failure(
 #[cfg(test)]
 mod tests {
     use alloy::consensus::{Receipt, ReceiptEnvelope, Transaction as _};
-    use alloy::primitives::{I256, aliases::I24};
     use alloy::providers::ProviderBuilder;
     use alloy::sol_types::{SolCall, SolError};
     use alloy::transports::TransportErrorKind;
@@ -642,8 +587,7 @@ mod tests {
 
     use super::*;
     use crate::client::{PositionRole, mock, now_ms};
-    use crate::contracts::{Maker, Perp as EarlierPerp, PerpV022, Position, v1};
-    use crate::convert::pack_balance_delta;
+    use crate::contracts::v1;
     use crate::errors::{PerpCityError, RevertClass};
     use crate::hft::gas::GasLimits;
 
@@ -726,7 +670,6 @@ mod tests {
         answer_send(&rpc, &client);
         let receipt = client
             .tx(mock::PERP, calldata(selector))
-            .with_market_era(Era::V1)
             .send()
             .await
             .unwrap();
@@ -755,7 +698,6 @@ mod tests {
         rpc.reverts(&TRANSFER_FROM_FAILED);
         let err = client
             .tx(mock::PERP, calldata(selector))
-            .with_market_era(Era::V1)
             .send()
             .await
             .unwrap_err();
@@ -783,95 +725,62 @@ mod tests {
         serde_json::json!({"blockHash": hash})
     }
 
-    /// Both liquidation roles use their resolved era when they preflight.
+    /// Both liquidation roles preflight at the head's hash in the next
+    /// second, capped at the liquidation limit, after the market's identity
+    /// and the position's size are read.
     #[tokio::test(start_paused = true)]
-    async fn liquidation_sends_preflight_on_the_market_era() {
+    async fn liquidation_sends_preflight_in_the_next_second() {
         let recipient = Address::repeat_byte(0x51);
         let pos_id = U256::from(7);
-        for era in [Era::V1, Era::Upgradeable] {
-            for role in [PositionRole::Taker, PositionRole::Maker] {
-                let (client, rpc) = mock::client();
-                client.chain().set_base_fee(100);
-                rpc.immutables(era);
-                let delta = pack_balance_delta(-2_500_000, 3_000_000);
-                match (era, role) {
-                    (Era::V1, PositionRole::Taker) => {
-                        rpc.call::<v1::Perp::positionsCall>(&v1::Position {
-                            delta,
-                            margin: 1_000_000,
-                            lastCumlFundingX96: I256::ZERO,
-                        });
-                    }
-                    (Era::V1, PositionRole::Maker) => {
-                        rpc.call::<v1::Perp::makerDetailsCall>(&v1::Maker {
-                            tickLower: I24::try_from(-60).unwrap(),
-                            tickUpper: I24::try_from(60).unwrap(),
-                            liquidity: 335_000_000,
-                            lastLpFeeGrowthInsideX128: U256::ZERO,
-                            lastCumlFunding: v1::MakerFunding {
-                                belowX96: I256::ZERO,
-                                withinInventoryX192: I256::ZERO,
-                            },
-                            lastFundingCorrectionX128: I256::ZERO,
-                        });
-                    }
-                    (Era::Upgradeable, PositionRole::Taker) => {
-                        rpc.call::<EarlierPerp::positionsCall>(&Position {
-                            delta,
-                            ..mock::position(1_000_000)
-                        });
-                    }
-                    (Era::Upgradeable, PositionRole::Maker) => {
-                        rpc.call::<EarlierPerp::makerDetailsCall>(&Maker {
-                            liquidity: 335_000_000,
-                            ..mock::maker(-60, 60, 0)
-                        });
-                    }
-                    (Era::Legacy, _) => unreachable!(),
+        for role in [PositionRole::Taker, PositionRole::Maker] {
+            let (client, rpc) = mock::client();
+            client.chain().set_base_fee(100);
+            rpc.immutables();
+            match role {
+                PositionRole::Taker => rpc.call::<v1::Perp::positionsCall>(&mock::position_with(
+                    -2_500_000, 3_000_000, 1_000_000, 0,
+                )),
+                PositionRole::Maker => {
+                    rpc.call::<v1::Perp::makerDetailsCall>(&mock::maker(-60, 60, 335_000_000));
                 }
-                let head = (era == Era::V1).then(|| rpc.block(500, 1_000));
-                rpc.response(&Bytes::new());
-                answer_send(&rpc, &client);
-
-                let receipt = match role {
-                    PositionRole::Taker => {
-                        client
-                            .liquidate_taker(pos_id, recipient, Urgency::Normal)
-                            .await
-                    }
-                    PositionRole::Maker => {
-                        client
-                            .liquidate_maker(pos_id, recipient, Urgency::Normal)
-                            .await
-                    }
-                }
-                .unwrap();
-                assert!(receipt.status());
-                let calls = rpc.params("eth_call");
-                let preflight = calls.last().unwrap();
-                assert_eq!(rpc.call_gas().last(), Some(&Some(GasLimits::LIQUIDATE)));
-                assert_eq!(
-                    &rpc.methods()[rpc.methods().len() - 3..],
-                    [
-                        "eth_call",
-                        "eth_sendRawTransaction",
-                        "eth_getTransactionReceipt"
-                    ]
-                );
-                if let Some(hash) = head {
-                    assert_eq!(preflight[1], block_pin(hash));
-                    assert_eq!(preflight.as_array().unwrap().len(), 4);
-                    assert_eq!(
-                        overrides(preflight),
-                        &serde_json::json!({"number": "0x1f5", "time": "0x3e9"})
-                    );
-                } else {
-                    assert_eq!(preflight.as_array().unwrap().len(), 2);
-                    assert_eq!(preflight[1], "pending");
-                    assert!(rpc.params("eth_getBlockByNumber").is_empty());
-                }
-                assert!(rpc.is_drained());
             }
+            let head = rpc.block(500, 1_000);
+            rpc.response(&Bytes::new());
+            answer_send(&rpc, &client);
+
+            let receipt = match role {
+                PositionRole::Taker => {
+                    client
+                        .liquidate_taker(pos_id, recipient, Urgency::Normal)
+                        .await
+                }
+                PositionRole::Maker => {
+                    client
+                        .liquidate_maker(pos_id, recipient, Urgency::Normal)
+                        .await
+                }
+            }
+            .unwrap();
+            assert!(receipt.status());
+            let calls = rpc.params("eth_call");
+            let preflight = calls.last().unwrap();
+            assert_eq!(rpc.call_gas().last(), Some(&Some(GasLimits::LIQUIDATE)));
+            assert_eq!(
+                &rpc.methods()[rpc.methods().len() - 4..],
+                [
+                    "eth_getBlockByNumber",
+                    "eth_call",
+                    "eth_sendRawTransaction",
+                    "eth_getTransactionReceipt"
+                ]
+            );
+            assert_eq!(preflight[1], block_pin(head));
+            assert_eq!(preflight.as_array().unwrap().len(), 4);
+            assert_eq!(
+                overrides(preflight),
+                &serde_json::json!({"number": "0x1f5", "time": "0x3e9"})
+            );
+            assert!(rpc.is_drained());
         }
     }
 
@@ -888,7 +797,6 @@ mod tests {
         answer_send(&rpc, &client);
         client
             .tx(mock::PERP, calldata(selector))
-            .with_market_era(Era::V1)
             .send()
             .await
             .unwrap();
@@ -906,7 +814,6 @@ mod tests {
         answer_send(&rpc, &client);
         client
             .tx(mock::PERP, calldata(selector))
-            .with_market_era(Era::V1)
             .send()
             .await
             .unwrap();
@@ -1040,7 +947,7 @@ mod tests {
     async fn a_zero_gas_limit_is_refused_before_any_request() {
         for selector in [
             v1::Perp::openTakerCall::SELECTOR,
-            EarlierPerp::openMakerCall::SELECTOR,
+            v1::Perp::openMakerCall::SELECTOR,
         ] {
             let (client, rpc) = mock::client();
             client.chain().set_base_fee(100);
@@ -1072,7 +979,6 @@ mod tests {
         answer_send(&rpc, &client);
         client
             .tx(mock::PERP, calldata(v1::Perp::moveMakerCall::SELECTOR))
-            .with_market_era(Era::V1)
             .with_gas_limit(2_000_000)
             .send()
             .await
@@ -1089,29 +995,22 @@ mod tests {
     /// dropped even when the estimate after it gets no answer.
     #[tokio::test]
     async fn an_out_of_gas_preflight_drops_the_limit_before_the_estimate() {
-        let selector = EarlierPerp::openMakerCall::SELECTOR;
-        for era in [Era::V1, Era::Upgradeable] {
-            let (client, rpc) = cached(selector, 500_000);
-            if era == Era::V1 {
-                rpc.block(500, 1_000);
-            }
-            rpc.node_error(-32000, "out of gas");
-            rpc.fails("request timed out");
-            if era == Era::V1 {
-                rpc.block(501, 1_001);
-                rpc.fails("request timed out");
-            }
-            let err = client
-                .tx(mock::PERP, calldata(selector))
-                .with_market_era(era)
-                .send()
-                .await
-                .unwrap_err();
-            assert!(err.is_transient(), "{err}");
-            assert_eq!(cached_limit(&client, selector), None);
-            assert_eq!(rpc.params("eth_estimateGas").len(), 1);
-            assert!(rpc.is_drained());
-        }
+        let selector = v1::Perp::openMakerCall::SELECTOR;
+        let (client, rpc) = cached(selector, 500_000);
+        rpc.block(500, 1_000);
+        rpc.node_error(-32000, "out of gas");
+        rpc.fails("request timed out");
+        rpc.block(501, 1_001);
+        rpc.fails("request timed out");
+        let err = client
+            .tx(mock::PERP, calldata(selector))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert_eq!(cached_limit(&client, selector), None);
+        assert_eq!(rpc.params("eth_estimateGas").len(), 1);
+        assert!(rpc.is_drained());
     }
 
     /// geth's answer for a block hash it has not seen, which a node behind
@@ -1147,9 +1046,7 @@ mod tests {
     }
 
     async fn send_on(path: Path, client: &PerpClient) -> Result<TransactionReceipt> {
-        let tx = client
-            .tx(mock::PERP, calldata(v1::Perp::adjustTakerCall::SELECTOR))
-            .with_market_era(Era::V1);
+        let tx = client.tx(mock::PERP, calldata(v1::Perp::adjustTakerCall::SELECTOR));
         match path {
             Path::Explicit => tx.with_gas_limit(2_000_000).send().await,
             Path::Estimate | Path::CacheHit => tx.send().await,
@@ -1242,30 +1139,6 @@ mod tests {
         r#"{"originalError":[{"code":-32005,"message":"rate limit exceeded","data":"0x000003e8"}]}"#,
     ];
 
-    #[tokio::test(start_paused = true)]
-    async fn wrapped_missing_blocks_and_quotas_are_transient_on_ordinary_sends() {
-        for data in WRAPPED_SIMULATION_FAILURES {
-            let (client, rpc) = mock::client();
-            client.chain().set_base_fee(100);
-            rpc.answers_error(-32603, "Internal error", Some(data));
-
-            let result = client
-                .tx(mock::PERP, calldata(v1::Perp::adjustTakerCall::SELECTOR))
-                .with_market_era(Era::Upgradeable)
-                .send()
-                .await;
-            assert!(
-                matches!(&result,
-                    Err(PerpCityError::Transaction(TransactionError::GasUnavailable { reason }))
-                    if reason.contains("Internal error")),
-                "{data}: {result:?}"
-            );
-            assert!(rpc.params("eth_getBlockByNumber").is_empty());
-            assert_eq!(rpc.params("eth_estimateGas").len(), 1);
-            assert!(rpc.is_drained());
-        }
-    }
-
     /// A second miss, or a failed head read after the first, is no
     /// answer: transient, nothing sent, and a cached limit kept. Not the
     /// call's failure.
@@ -1326,7 +1199,6 @@ mod tests {
             answer_send(&rpc, &client);
             client
                 .tx(mock::PERP, calldata(selector))
-                .with_market_era(Era::V1)
                 .send()
                 .await
                 .unwrap();
@@ -1386,108 +1258,38 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_empty_revert_at_an_explicit_limit_is_checked_without_the_cap() {
-        for era in [Era::Upgradeable, Era::V1] {
-            for uncapped_reverts in [false, true] {
-                let (client, rpc) = v1_trade_on(Path::Explicit);
-                let head = (era == Era::V1).then(|| rpc.block(500, 1_000));
-                rpc.reverts(&[]);
-                if uncapped_reverts {
-                    rpc.reverts(&TRANSFER_FROM_FAILED);
-                } else {
-                    rpc.response(&Bytes::new());
-                }
-                let error = client
-                    .tx(mock::PERP, calldata(v1::Perp::adjustTakerCall::SELECTOR))
-                    .with_market_era(era)
-                    .with_gas_limit(2_000_000)
-                    .send()
-                    .await
-                    .unwrap_err();
-                if uncapped_reverts {
-                    assert!(
-                        matches!(error, PerpCityError::Transaction(TransactionError::SimulationReverted {
-                            selector, ..
-                        }) if selector.0 == TRANSFER_FROM_FAILED),
-                        "{error}"
-                    );
-                } else {
-                    assert!(
-                        matches!(error, PerpCityError::Transaction(TransactionError::GasLimitTooLow {
-                            gas_limit: 2_000_000, ref error_name
-                        }) if error_name == "execution reverted"),
-                        "{error}"
-                    );
-                }
-                assert_eq!(rpc.call_gas(), [Some(2_000_000), None]);
-                for call in rpc.params("eth_call") {
-                    if let Some(head) = head {
-                        assert_eq!(call[1], block_pin(head));
-                    } else {
-                        assert_eq!(call.as_array().unwrap().len(), 2);
-                    }
-                }
-                assert!(rpc.sent_txs().is_empty());
-                assert!(rpc.is_drained());
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_empty_revert_reestimates_cached_v022_and_nonmarket_sends() {
-        let selector = [0xa9, 0x05, 0x9c, 0xbb]; // transfer(address,uint256)
-        for ordinary in [false, true] {
-            let (client, rpc) = cached(selector, 45_415);
-            if ordinary {
-                rpc.era_probe(Era::Upgradeable);
-            } else {
-                rpc.reverts(&[]);
-            }
-            let head = (!ordinary).then(|| rpc.block(500, 1_000));
+        for uncapped_reverts in [false, true] {
+            let (client, rpc) = v1_trade_on(Path::Explicit);
+            let head = rpc.block(500, 1_000);
             rpc.reverts(&[]);
-            rpc.quantity(60_000);
-            answer_send(&rpc, &client);
-            client
-                .tx(mock::PERP, calldata(selector))
-                .send()
-                .await
-                .unwrap();
-            let estimates = rpc.params("eth_estimateGas");
-            assert_eq!(estimates.len(), 1);
-            if let Some(head) = head {
-                assert_eq!(estimates[0][1], block_pin(head));
+            if uncapped_reverts {
+                rpc.reverts(&TRANSFER_FROM_FAILED);
             } else {
-                assert_eq!(estimates[0].as_array().unwrap().len(), 2);
+                rpc.response(&Bytes::new());
             }
-            assert!(estimates[0][0].get("gas").is_none());
-            assert_eq!(cached_limit(&client, selector), Some(72_000));
-            assert_eq!(rpc.sent_txs()[0].gas_limit(), 72_000);
+            let error = send_on(Path::Explicit, &client).await.unwrap_err();
+            if uncapped_reverts {
+                assert!(
+                    matches!(error, PerpCityError::Transaction(TransactionError::SimulationReverted {
+                        selector, ..
+                    }) if selector.0 == TRANSFER_FROM_FAILED),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    matches!(error, PerpCityError::Transaction(TransactionError::GasLimitTooLow {
+                        gas_limit: 2_000_000, ref error_name
+                    }) if error_name == "execution reverted"),
+                    "{error}"
+                );
+            }
+            assert_eq!(rpc.call_gas(), [Some(2_000_000), None]);
+            for call in rpc.params("eth_call") {
+                assert_eq!(call[1], block_pin(head));
+            }
+            assert!(rpc.sent_txs().is_empty());
             assert!(rpc.is_drained());
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cold_v022_sends_cache_the_positive_identity() {
-        let (client, rpc) = mock::client();
-        client.chain().set_base_fee(100);
-        let selector = EarlierPerp::openMakerCall::SELECTOR;
-        rpc.era_probe(Era::Upgradeable);
-        rpc.quantity(200_000);
-        answer_send(&rpc, &client);
-        rpc.raw(&[]);
-        answer_send(&rpc, &client);
-        for _ in 0..2 {
-            client
-                .tx(mock::PERP, calldata(selector))
-                .send()
-                .await
-                .unwrap();
-        }
-        assert_eq!(rpc.call_gas(), [None, Some(800_000)]);
-        assert!(rpc.params("eth_getBlockByNumber").is_empty());
-        rpc.call::<EarlierPerp::POOL_IDCall>(&mock::POOL_ID);
-        assert_eq!(client.market().era().await.unwrap(), Era::Upgradeable);
-        assert_eq!(rpc.call_gas(), [None, Some(800_000), None]);
-        assert!(rpc.is_drained());
     }
 
     /// An explicit limit whose preflight reverts is run once more without
@@ -1501,7 +1303,6 @@ mod tests {
         rpc.response(&Bytes::new());
         let err = client
             .tx(mock::PERP, calldata(v1::Perp::moveMakerCall::SELECTOR))
-            .with_market_era(Era::V1)
             .with_gas_limit(400_000)
             .send()
             .await
@@ -1545,218 +1346,10 @@ mod tests {
         assert!(rpc.is_drained());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_v022_capped_revert_is_checked_at_pending() {
-        let (client, rpc) = mock::client();
-        client.chain().set_base_fee(100);
-        rpc.era_probe(Era::Upgradeable);
-        rpc.reverts(&TRANSFER_FROM_FAILED);
-        rpc.reverts(&v1::Perp::DeadlineExpired::SELECTOR);
-        let err = client
-            .tx(mock::PERP, calldata(PerpV022::liquidateTakerCall::SELECTOR))
-            .with_gas_limit(GasLimits::LIQUIDATE)
-            .send()
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, PerpCityError::Transaction(TransactionError::SimulationReverted {
-                selector, ..
-            }) if selector.0 == v1::Perp::DeadlineExpired::SELECTOR),
-            "{err}"
-        );
-        let preflight = rpc.params("eth_call").pop().unwrap();
-        assert_eq!(preflight[1], "pending");
-        assert_eq!(preflight.as_array().unwrap().len(), 2);
-        assert_eq!(rpc.methods(), ["eth_call", "eth_call", "eth_call"]);
-        assert_eq!(rpc.call_gas(), [None, Some(GasLimits::LIQUIDATE), None]);
-        assert!(rpc.is_drained());
-    }
-
-    /// A liquidation built for a market and sent through the public
-    /// [`PerpClient::tx`] with no era, as a caller liquidating across
-    /// markets sends [`MarketReader::liquidation_calldata`](super::super::MarketReader::liquidation_calldata):
-    /// the market's era is read, so a `v1.0.0` liquidation, taker or
-    /// maker, is preflighted at the head's hash in the next second, and a
-    /// `v0.2.2` one, under the same selector, at `pending`.
-    #[tokio::test(start_paused = true)]
-    async fn a_liquidation_through_tx_reads_the_market_era() {
-        for era in [Era::V1, Era::Upgradeable] {
-            for selector in [
-                v1::Perp::liquidateTakerCall::SELECTOR,
-                v1::Perp::liquidateMakerCall::SELECTOR,
-            ] {
-                let (client, rpc) = mock::client();
-                client.chain().set_base_fee(100);
-                rpc.era_probe(era);
-                let head = (era == Era::V1).then(|| rpc.block(500, 1_000));
-                rpc.response(&Bytes::new());
-                answer_send(&rpc, &client);
-                client
-                    .tx(mock::PERP, calldata(selector))
-                    .with_gas_limit(GasLimits::LIQUIDATE)
-                    .send()
-                    .await
-                    .unwrap();
-                let preflight = rpc.params("eth_call").pop().unwrap();
-                assert_eq!(rpc.call_gas().last(), Some(&Some(GasLimits::LIQUIDATE)));
-                match head {
-                    Some(hash) => {
-                        assert_eq!(preflight[1], block_pin(hash), "{era:?}");
-                        assert_eq!(preflight.as_array().unwrap().len(), 4);
-                        assert_eq!(
-                            overrides(&preflight),
-                            &serde_json::json!({"number": "0x1f5", "time": "0x3e9"})
-                        );
-                    }
-                    None => {
-                        assert_eq!(preflight[1], "pending", "{era:?}");
-                        assert_eq!(preflight.as_array().unwrap().len(), 2);
-                        assert!(rpc.params("eth_getBlockByNumber").is_empty());
-                    }
-                }
-                assert_eq!(rpc.sent_txs().len(), 1);
-                assert!(rpc.is_drained());
-            }
-        }
-    }
-
-    /// A liquidation whose market era cannot be read sends nothing: the
-    /// read's failure with no answer from the node is transient.
+    /// A typed liquidation whose market identity read gets no answer is
+    /// the transient [`PerpCityError::Rpc`], and sends nothing.
     #[tokio::test]
-    async fn a_liquidation_without_its_era_sends_nothing() {
-        for selector in [
-            v1::Perp::liquidateMakerCall::SELECTOR,
-            v1::Perp::touchCall::SELECTOR,
-        ] {
-            let (client, rpc) = mock::client();
-            client.chain().set_base_fee(100);
-            rpc.fails("request timed out");
-            let err = client
-                .tx(mock::PERP, calldata(selector))
-                .with_gas_limit(GasLimits::LIQUIDATE)
-                .send()
-                .await
-                .unwrap_err();
-            assert!(err.is_transient(), "{err}");
-            assert_eq!(rpc.methods(), ["eth_call"]);
-            assert!(rpc.sent_txs().is_empty());
-            assert!(rpc.is_drained());
-        }
-    }
-
-    /// A client bound to a market of one era liquidates on a market of the
-    /// other era through [`PerpClient::tx`], with an explicit limit and
-    /// without one: the era read goes to the target market, and the
-    /// simulation is the target's. On `v1.0.0` it pins the head's hash
-    /// with the next block's overrides (four params); on `v0.2.2` it runs
-    /// at the endpoint's block with no head read.
-    #[tokio::test(start_paused = true)]
-    async fn a_liquidation_on_another_market_reads_that_markets_era() {
-        let target = Address::repeat_byte(0x77);
-        for (own, other) in [(Era::Upgradeable, Era::V1), (Era::V1, Era::Upgradeable)] {
-            for explicit in [true, false] {
-                let case = format!("own {own:?}, target {other:?}, explicit {explicit}");
-                let (client, rpc) = mock::client();
-                client.chain().set_base_fee(100);
-                rpc.immutables(own);
-                assert_eq!(client.market().era().await.unwrap(), own);
-                let own_reads = rpc.call_routes().len();
-                rpc.era_probe(other);
-                let head = (other == Era::V1).then(|| rpc.block(500, 1_000));
-                let method = if explicit {
-                    rpc.response(&Bytes::new());
-                    "eth_call"
-                } else {
-                    rpc.quantity(400_000);
-                    "eth_estimateGas"
-                };
-                answer_send(&rpc, &client);
-                let tx = client.tx(target, calldata(v1::Perp::liquidateMakerCall::SELECTOR));
-                let tx = if explicit {
-                    tx.with_gas_limit(GasLimits::LIQUIDATE)
-                } else {
-                    tx
-                };
-                tx.send().await.unwrap();
-
-                let era_reads = &rpc.call_routes()[own_reads..own_reads + 1];
-                assert!(
-                    era_reads.iter().all(|(_, to)| *to == Some(target)),
-                    "{case}: {era_reads:?}"
-                );
-                let simulation = rpc.params(method).pop().unwrap();
-                assert_eq!(
-                    simulation[0]["to"],
-                    target.to_string().to_lowercase(),
-                    "{case}"
-                );
-                match head {
-                    Some(hash) => {
-                        assert_eq!(simulation[1], block_pin(hash), "{case}");
-                        assert_eq!(simulation.as_array().unwrap().len(), 4, "{case}");
-                        assert_eq!(
-                            overrides(&simulation),
-                            &serde_json::json!({"number": "0x1f5", "time": "0x3e9"}),
-                            "{case}"
-                        );
-                    }
-                    None => {
-                        if explicit {
-                            assert_eq!(simulation[1], "pending", "{case}");
-                        }
-                        assert!(simulation.as_array().unwrap().len() < 4, "{case}");
-                        assert!(rpc.params("eth_getBlockByNumber").is_empty(), "{case}");
-                    }
-                }
-                assert_eq!(rpc.sent_txs()[0].to(), Some(target), "{case}");
-                assert!(rpc.is_drained(), "{case}");
-            }
-        }
-    }
-
-    /// `touch()` accrues the market, and build `58b42b7` shares its
-    /// selector: sent through [`PerpClient::tx`] it reads the market's era,
-    /// so a `v1.0.0` touch is estimated in the next block and an earlier
-    /// build's at the endpoint's block.
-    #[tokio::test(start_paused = true)]
-    async fn a_touch_through_tx_reads_the_market_era() {
-        for era in [Era::V1, Era::Upgradeable] {
-            let (client, rpc) = mock::client();
-            client.chain().set_base_fee(100);
-            rpc.era_probe(era);
-            let head = (era == Era::V1).then(|| rpc.block(500, 1_000));
-            rpc.quantity(60_000);
-            answer_send(&rpc, &client);
-            client
-                .tx(mock::PERP, v1::Perp::touchCall {}.abi_encode().into())
-                .send()
-                .await
-                .unwrap();
-            let estimate = rpc.params("eth_estimateGas").pop().unwrap();
-            match head {
-                Some(hash) => {
-                    assert_eq!(estimate[1], block_pin(hash));
-                    assert_eq!(
-                        overrides(&estimate),
-                        &serde_json::json!({"number": "0x1f5", "time": "0x3e9"})
-                    );
-                }
-                None => {
-                    assert!(estimate.as_array().unwrap().len() < 4, "{era:?}");
-                    assert!(rpc.params("eth_getBlockByNumber").is_empty());
-                }
-            }
-            assert_eq!(rpc.calls().len(), 1, "{era:?}: the era read");
-            assert_eq!(rpc.sent_txs().len(), 1);
-            assert!(rpc.is_drained(), "{era:?}");
-        }
-    }
-
-    /// A typed liquidation whose market era read gets no answer is the
-    /// transient [`PerpCityError::Rpc`], as through [`PerpClient::tx`], and
-    /// sends nothing.
-    #[tokio::test]
-    async fn a_typed_liquidation_without_its_era_is_transient() {
+    async fn a_typed_liquidation_without_its_market_identity_is_transient() {
         for role in [PositionRole::Taker, PositionRole::Maker] {
             let (client, rpc) = mock::client();
             client.chain().set_base_fee(100);
@@ -1935,7 +1528,6 @@ mod tests {
         async fn send(client: &PerpClient) -> Result<TransactionReceipt> {
             client
                 .tx(mock::PERP, calldata(v1::Perp::moveMakerCall::SELECTOR))
-                .with_market_era(Era::V1)
                 .with_gas_limit(400_000)
                 .send()
                 .await
@@ -2226,25 +1818,40 @@ mod tests {
         }
     }
 
+    /// The position's size read for a liquidation probe of `role`.
+    fn liquidation_size(rpc: &mock::Rpc, role: PositionRole) {
+        match role {
+            PositionRole::Taker => {
+                rpc.call::<v1::Perp::positionsCall>(&mock::position_with(-5, 5, 1_000_000, 0));
+            }
+            PositionRole::Maker => {
+                rpc.call::<v1::Perp::makerDetailsCall>(&mock::maker(-60, 60, 5));
+            }
+        }
+    }
+
+    async fn probe(client: &PerpClient, role: PositionRole) -> Result<()> {
+        let from = client.address();
+        match role {
+            PositionRole::Maker => client.simulate_liquidate_maker(U256::ONE, from).await,
+            PositionRole::Taker => client.simulate_liquidate_taker(U256::ONE, from).await,
+        }
+    }
+
     #[tokio::test]
     async fn liquidation_probes_check_an_empty_revert_without_the_gas_cap() {
-        for maker in [true, false] {
+        for role in [PositionRole::Maker, PositionRole::Taker] {
             for uncapped_passes in [true, false] {
                 let (client, rpc) = mock::client();
-                rpc.immutables(Era::Legacy);
+                rpc.immutables();
+                liquidation_size(&rpc, role);
                 rpc.reverts(&[]);
                 if uncapped_passes {
                     rpc.response(&Bytes::new());
                 } else {
-                    rpc.reverts(&EarlierPerp::NotLiquidatable::SELECTOR);
+                    rpc.reverts(&v1::Perp::NotLiquidatable::SELECTOR);
                 }
-                let from = client.address();
-                let error = if maker {
-                    client.simulate_liquidate_maker(U256::ONE, from).await
-                } else {
-                    client.simulate_liquidate_taker(U256::ONE, from).await
-                }
-                .unwrap_err();
+                let error = probe(&client, role).await.unwrap_err();
 
                 if uncapped_passes {
                     assert!(
@@ -2258,13 +1865,13 @@ mod tests {
                 } else {
                     assert!(
                         matches!(&error, PerpCityError::Transaction(error)
-                            if error.is_revert::<EarlierPerp::NotLiquidatable>()),
+                            if error.is_revert::<v1::Perp::NotLiquidatable>()),
                         "{error:?}"
                     );
                 }
-                assert_eq!(rpc.call_gas()[2..], [Some(GasLimits::LIQUIDATE), None]);
+                assert_eq!(rpc.call_gas()[3..], [Some(GasLimits::LIQUIDATE), None]);
                 assert!(
-                    rpc.params("eth_call")[2..]
+                    rpc.params("eth_call")[3..]
                         .iter()
                         .all(|params| params[1] == "pending")
                 );
@@ -2275,32 +1882,20 @@ mod tests {
 
     #[tokio::test]
     async fn liquidation_probes_keep_position_size_read_quotas_transient() {
-        for era in [Era::Upgradeable, Era::V1] {
-            for maker in [true, false] {
-                for execution in [false, true] {
-                    let (client, rpc) = mock::client();
-                    rpc.immutables(era);
-                    if execution {
-                        rpc.reverts(&EarlierPerp::NotLiquidatable::SELECTOR);
-                    } else {
-                        rpc.node_error(-32005, "Too Many Requests");
-                    }
-                    let from = client.address();
-                    let error = if maker {
-                        client.simulate_liquidate_maker(U256::ONE, from).await
-                    } else {
-                        client.simulate_liquidate_taker(U256::ONE, from).await
-                    }
-                    .unwrap_err();
-
-                    assert_eq!(
-                        error.is_transient(),
-                        !execution,
-                        "{era:?} maker={maker}: {error:?}"
-                    );
-                    assert_eq!(rpc.call_gas(), [None; 3]);
-                    assert!(rpc.is_drained());
+        for role in [PositionRole::Maker, PositionRole::Taker] {
+            for execution in [false, true] {
+                let (client, rpc) = mock::client();
+                rpc.immutables();
+                if execution {
+                    rpc.reverts(&v1::Perp::NotLiquidatable::SELECTOR);
+                } else {
+                    rpc.node_error(-32005, "Too Many Requests");
                 }
+                let error = probe(&client, role).await.unwrap_err();
+
+                assert_eq!(error.is_transient(), !execution, "{role:?}: {error:?}");
+                assert_eq!(rpc.call_gas(), [None; 3]);
+                assert!(rpc.is_drained());
             }
         }
     }
@@ -2322,7 +1917,6 @@ mod tests {
         async fn send(client: &PerpClient) -> Result<TransactionReceipt> {
             client
                 .tx(mock::PERP, calldata(v1::Perp::adjustTakerCall::SELECTOR))
-                .with_market_era(Era::V1)
                 .with_gas_limit(20_999)
                 .send()
                 .await
@@ -2398,20 +1992,19 @@ mod tests {
             let selector = v1::Perp::adjustTakerCall::SELECTOR;
             for path in [Path::Estimate, Path::CacheHit, Path::Explicit] {
                 let (client, rpc) = v1_trade_on(path);
-                rpc.immutables(Era::Upgradeable);
-                client.market().era().await.unwrap();
-                rpc.node_error(code, message);
-                let tx = client.tx(mock::PERP, calldata(selector));
-                let (tx, method) = match path {
-                    Path::Estimate => (tx, "eth_estimateGas"),
-                    Path::CacheHit => (tx, "eth_call"),
-                    Path::Explicit => (tx.with_gas_limit(2_000_000), "eth_call"),
+                for number in [500, 501] {
+                    rpc.block(number, 1_000);
+                    rpc.node_error(code, message);
+                }
+                let method = match path {
+                    Path::Estimate => "eth_estimateGas",
+                    Path::CacheHit | Path::Explicit => "eth_call",
                 };
-                gas_unavailable(tx.send().await.map(drop), message);
-                assert!(rpc.params("eth_getBlockByNumber").is_empty(), "{path:?}");
+                gas_unavailable(send_on(path, &client).await.map(drop), message);
+                assert_eq!(rpc.params("eth_getBlockByNumber").len(), 2, "{path:?}");
                 let params = rpc.params(method);
-                assert_eq!(params.len(), if method == "eth_call" { 3 } else { 1 });
-                assert_eq!(params.last().unwrap().as_array().unwrap().len(), 2);
+                assert_eq!(params.len(), 2, "{path:?}");
+                assert_eq!(params.last().unwrap().as_array().unwrap().len(), 4);
                 if let Path::CacheHit = path {
                     assert_eq!(cached_limit(&client, selector), Some(1_560_000));
                     assert!(rpc.params("eth_estimateGas").is_empty());
@@ -2422,36 +2015,13 @@ mod tests {
 
             for role in [PositionRole::Maker, PositionRole::Taker] {
                 let (client, rpc) = mock::client();
-                rpc.immutables(Era::Legacy);
+                rpc.immutables();
+                liquidation_size(&rpc, role);
                 rpc.node_error(code, message);
-                let market = client.market();
-                let from = client.address();
-                let result = match role {
-                    PositionRole::Maker => {
-                        market.simulate_liquidate_maker(from, U256::ONE, from).await
-                    }
-                    PositionRole::Taker => {
-                        market.simulate_liquidate_taker(from, U256::ONE, from).await
-                    }
-                };
-                gas_unavailable(result, message);
+                gas_unavailable(probe(&client, role).await, message);
                 assert_eq!(rpc.call_gas().last(), Some(&Some(GasLimits::LIQUIDATE)));
                 assert!(rpc.is_drained());
             }
-
-            let (client, rpc) = mock::client();
-            rpc.quantity(500);
-            let head = rpc.block(500, 1_000);
-            rpc.node_error(code, message);
-            let state = client.market().state_at_head().await.unwrap();
-            gas_unavailable(
-                state
-                    .simulate_from(client.address(), &calldata(selector))
-                    .await,
-                message,
-            );
-            assert_eq!(rpc.params("eth_call")[0][1], block_pin(head));
-            assert!(rpc.is_drained());
         }
     }
 
@@ -2922,83 +2492,6 @@ mod tests {
             if reason.contains("request timed out"))
         );
         assert_eq!(rpc.params("eth_getBlockByNumber").len(), 2);
-        assert!(rpc.is_drained());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn raw_sends_pin_v1_and_unidentified_targets() {
-        let (reader, active) = mock::client();
-        active.immutables(Era::V1);
-        assert_eq!(reader.market().era().await.unwrap(), Era::V1);
-
-        for identity in [
-            "cached v1",
-            "fresh v1",
-            "empty",
-            "revert",
-            "behind",
-            "legacy",
-        ] {
-            let (sender, rpc) = mock::client();
-            sender.chain().set_base_fee(100);
-            let data = match identity {
-                "cached v1" => {
-                    rpc.immutables(Era::V1);
-                    assert_eq!(sender.market().era().await.unwrap(), Era::V1);
-                    v1::Perp::donateCall { amount: 1 }.abi_encode()
-                }
-                "fresh v1" => {
-                    rpc.era_probe(Era::V1);
-                    v1::Perp::touchCall {}.abi_encode()
-                }
-                _ => {
-                    match identity {
-                        "empty" => rpc.raw(&[]),
-                        "revert" => rpc.node_error(3, "execution reverted"),
-                        "behind" => rpc.node_error(-32000, "header not found"),
-                        "legacy" => rpc.era_probe(Era::Legacy),
-                        _ => unreachable!(),
-                    }
-                    v1::Perp::liquidateMakerCall {
-                        posId: U256::from(17),
-                        liquidationFeeRecipient: sender.address(),
-                        liquidityAmount: 1,
-                    }
-                    .abi_encode()
-                }
-            };
-            let hash = rpc.block(500, 1_000);
-            rpc.response(&Bytes::new());
-            answer_send(&rpc, &sender);
-            sender
-                .tx(mock::PERP, data.into())
-                .with_gas_limit(900_000)
-                .send()
-                .await
-                .unwrap();
-            let call = rpc.params("eth_call").pop().unwrap();
-            assert_eq!(call[1], block_pin(hash), "{identity}");
-            assert_eq!(
-                overrides(&call),
-                &serde_json::json!({"number": "0x1f5", "time": "0x3e9"}),
-                "{identity}"
-            );
-            assert_eq!(rpc.sent_txs().len(), 1);
-            assert!(rpc.is_drained(), "{identity}");
-        }
-
-        // Round 9 also covered a positive v1 identity followed by a missing head.
-        let (sender, rpc) = mock::client();
-        rpc.era_probe(Era::V1);
-        rpc.raw(&[]);
-        let error = sender
-            .tx(mock::PERP, calldata(v1::Perp::touchCall::SELECTOR))
-            .with_gas_limit(900_000)
-            .send()
-            .await
-            .unwrap_err();
-        assert!(error.is_transient());
-        assert!(rpc.sent_txs().is_empty());
         assert!(rpc.is_drained());
     }
 }

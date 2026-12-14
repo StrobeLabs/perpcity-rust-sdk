@@ -57,24 +57,33 @@ async fn main() -> Result<()> {
 
     let chain = ChainReader::arbitrum_sepolia(transport);
     let client = PerpClient::new(chain.market(perp), signer);
-    println!("connected to {rpc_url} as {}", client.address());
+    println!("Arbitrum Sepolia signer {}", client.address());
 
     // -- Warm caches --
     client.sync_nonce().await?;
     client.chain().refresh_gas().await?;
-    client.ensure_approval(U256::MAX).await?;
+    client.ensure_approval(U256::from(10_000_000u64)).await?;
 
     // -- Read market state, then open/close a tiny position via KMS signing --
     let config = client.market().get_config().await?;
     println!("pool price: {:.2}", config.pool_price);
 
+    // A long of 1 perp: its limit is the most USDC it may cost, the pool
+    // price of one perp plus 5%, and the fee bound is sized for that volume.
+    // Scaled by 1.05 before the shift and rounded up, so the allowance is
+    // at least one atom however small the price.
+    let scaled = config.pool_price.x96() * U256::from(1_050_000u64);
+    let cost_limit = UsdcAtoms::try_from((scaled + (U256::ONE << 96) - U256::ONE) >> 96)?;
+    let fee = MaxTotalFee::ForVolume(cost_limit);
     let open = client
         .open_taker(
-            &OpenTakerParams {
-                margin: 10.0,
-                perp_delta: 1.0,
-                amt1_limit: 0,
+            client.address(),
+            &ExactOpenTakerParams {
+                margin: UsdcAtoms::new(10_000_000),
+                perp_delta: PerpDelta::new(1_000_000),
+                amt1_limit: cost_limit,
             },
+            fee,
             Urgency::Normal,
         )
         .await?;
@@ -82,15 +91,7 @@ async fn main() -> Result<()> {
 
     client.chain().refresh_gas().await?;
     let result = client
-        .adjust_taker(
-            &AdjustTakerParams {
-                pos_id: open.pos_id,
-                margin_delta: 0.0,
-                perp_delta: -1.0,
-                amt1_limit: u128::MAX,
-            },
-            Urgency::Normal,
-        )
+        .close_taker(open.pos_id, None, fee, Urgency::Normal)
         .await?;
     println!("closed: {}", result.tx_hash);
 

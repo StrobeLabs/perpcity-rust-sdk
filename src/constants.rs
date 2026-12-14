@@ -23,25 +23,17 @@ pub const Q96_U128: u128 = 1_u128 << 96;
 /// 10^6 — the scaling factor for USDC amounts, margin ratios, and fees.
 pub const SCALE_1E6: u32 = 1_000_000;
 
-/// 0.5 scaled by 1e6 (i.e. 500_000).
-pub const ONE_HALF: u32 = 500_000;
-
 /// 10^18 — WAD scaling factor used in some internal math.
 pub const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
-
-/// 1% scaled by WAD (10^16).
-pub const WAD_ONE_PERCENT: U256 = U256::from_limbs([10_000_000_000_000_000, 0, 0, 0]);
 
 /// Tick spacing for all PerpCity pools.
 pub const TICK_SPACING: i32 = 30;
 
-/// Time-weighted average price window in seconds (1 hour).
-pub const TWAVG_WINDOW: u32 = 3600;
-
 /// Minimum margin required to open a position: 5 USDC (5 * 10^6).
 pub const MIN_OPENING_MARGIN: u32 = 5_000_000;
 
-/// Funding interval in seconds (1 day).
+/// One day in seconds (`ONE_DAY`): the period funding and utilization
+/// rates are quoted per.
 pub const INTERVAL: u64 = 86_400;
 
 /// sqrt(1e-6) * 2^96 — the minimum starting sqrtPriceX96 accepted by the factory.
@@ -50,10 +42,11 @@ pub const MIN_SQRT_PRICE_X96: U256 = uint!(79228162514264337593543951_U256);
 /// sqrt(1e6) * 2^96 — the maximum starting sqrtPriceX96 accepted by the factory.
 pub const MAX_SQRT_PRICE_X96: U256 = uint!(79228162514264337593543950336000_U256);
 
-/// Uniswap V4's minimum usable swap limit, used by deployed Perp contracts.
+/// Uniswap V4's minimum usable swap limit: the widest bound a
+/// [`PoolSnapshot`](crate::math::swap::PoolSnapshot) can carry.
 pub const MIN_SWAP_SQRT_PRICE_X96: U256 = uint!(4295128740_U256);
 
-/// Uniswap V4's maximum usable swap limit, used by deployed Perp contracts.
+/// Uniswap V4's maximum usable swap limit.
 pub const MAX_SWAP_SQRT_PRICE_X96: U256 =
     uint!(1461446703485210103287273052203988822378723970341_U256);
 
@@ -84,10 +77,6 @@ pub const MAX_TICK: i32 = 138_180;
 /// Total supply of the internal accounting token: type(uint120).max.
 pub const ACCOUNTING_TOKEN_SUPPLY: U256 = U256::from_limbs([u64::MAX, u64::MAX >> 8, 0, 0]); // 2^120 - 1
 
-/// Maximum protocol fee of the two earlier builds: 5% scaled by 1e6
-/// (50_000), the `ProtocolFeeManager`'s bound there.
-pub const MAX_PROTOCOL_FEE: u32 = 50_000;
-
 /// `v1.0.0`'s maximum protocol fee (`MAX_PROTOCOL_FEE`): 1% scaled by 1e6.
 /// The fee module keeps the other 99% for its own rates, and the close
 /// reserve of a liquidation adds it to the module's `maxSwapFee()`.
@@ -101,19 +90,10 @@ pub const V1_MAX_PROTOCOL_FEE: u32 = 10_000;
 /// f64. This bound holds regardless of price magnitude.
 pub const Q96_PRECISION: f64 = 0.000001;
 
-/// ERC721 name for PerpCity position NFTs.
-pub const ERC721_NAME: &str = "Perp City Positions";
-
-/// ERC721 symbol for PerpCity position NFTs.
-pub const ERC721_SYMBOL: &str = "PERPCITY";
-
 // ── SDK read policy (not mirrored from Constants.sol) ─────────────────
 
-/// Blocks to lag behind the head when pinning snapshot reads (the pool
-/// snapshot and maker equity batches): on load-balanced RPC endpoints the
-/// newest block's state may not be materialized on every replica yet, and
-/// Arbitrum produces ~4 blocks/s so the lag stays under two seconds of
-/// staleness.
+/// Blocks behind the head that `MarketReader::state()` pins. On load-balanced
+/// endpoints, the newest block may take time to reach every replica.
 pub const SNAPSHOT_BLOCK_LAG: u64 = 8;
 
 /// Block span of the first `eth_getLogs` request in a chunked log scan,
@@ -154,18 +134,8 @@ mod tests {
     }
 
     #[test]
-    fn one_half_is_half_of_scale() {
-        assert_eq!(ONE_HALF, SCALE_1E6 / 2);
-    }
-
-    #[test]
     fn wad_value() {
         assert_eq!(WAD, U256::from(10u64).pow(U256::from(18)));
-    }
-
-    #[test]
-    fn wad_one_percent_value() {
-        assert_eq!(WAD_ONE_PERCENT, U256::from(10u64).pow(U256::from(16)));
     }
 
     #[test]
@@ -226,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn deployed_swap_limits_match_contract() {
+    fn uniswap_swap_limits_match_tick_math() {
         assert_eq!(MIN_SWAP_SQRT_PRICE_X96, U256::from(4_295_128_740u64));
         let max =
             U256::from_str_radix("1461446703485210103287273052203988822378723970341", 10).unwrap();

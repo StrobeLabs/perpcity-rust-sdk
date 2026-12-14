@@ -14,8 +14,6 @@ use std::env;
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy::consensus::Transaction;
@@ -33,8 +31,6 @@ use alloy::sol;
 use alloy::sol_types::SolValue;
 use serde_json::Value;
 use tokio::time::sleep;
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Metadata, Subscriber};
 
 use perpcity_sdk::contracts::v1::{
     AdjustMakerParams, AdjustTakerParams, Modules, MoveMakerParams, OpenMakerParams,
@@ -690,43 +686,4 @@ pub async fn measure_gas(provider: &impl Provider, hash: B256, label: &str) -> G
         floor,
         sent,
     }
-}
-
-/// Counts the warnings the SDK's maker writes log, for a future run with
-/// `tracing::instrument::WithSubscriber::with_subscriber`: a removal the
-/// close-depth check refused and the contract accepted logs one.
-#[derive(Clone, Default)]
-pub struct MakerWarnings(Arc<AtomicUsize>);
-
-impl MakerWarnings {
-    pub fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-impl Subscriber for MakerWarnings {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() == Level::WARN
-            && metadata
-                .target()
-                .starts_with("perpcity_sdk::client::v1_trades::maker")
-    }
-
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        if self.enabled(event.metadata()) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn enter(&self, _: &Id) {}
-
-    fn exit(&self, _: &Id) {}
 }

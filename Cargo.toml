@@ -1,6 +1,6 @@
 [package]
 name = "perpcity-sdk"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Rust SDK for the PerpCity perpetual futures protocol on Arbitrum"
@@ -69,9 +69,6 @@ name = "hft_bot"
 name = "taker_price_impact"
 
 [[example]]
-name = "maker_equity"
-
-[[example]]
 name = "aws_kms_signer"
 required-features = ["aws"]
 
@@ -86,10 +83,6 @@ harness = false
 [[bench]]
 name = "transport_bench"
 harness = false
-
-[[test]]
-name = "replay_properties"
-required-features = ["test-utils"]
 
 [[bench]]
 name = "history_bench"
