@@ -5,6 +5,7 @@ The [client](../../DESIGN.md) pins valuation inputs and each preview to the hand
 | Type | Invariant | Produced by | Consumed by |
 |---|---|---|---|
 | [`v1::PositionPreview`](../../../contracts/v1.rs#L28) | The contract's settled balances, mark, valuation and full-size risk flags at the block. | [`StateAt::preview_position`](../../DESIGN.md) and [`StateAt::preview_positions`](../../DESIGN.md). | The strategy layer's position reports and liquidation and backstop sweeps. |
+| [`v1::FundingState`](../../../contracts/v1.rs#L28) | Signed perp base and maker inventory in Q96, plus total maker liquidity. | [`StateAt::funding_state`](../../DESIGN.md) reads all three at one block. | The strategy layer can compare these balances with the raw position legs and the fractional inventory of all open bands at this block. |
 | [`TvlCap`](mod.rs#L24) | The collateral cap and the accounted TVL in USDC atoms. | [`StateAt::tvl_cap`](../../DESIGN.md) reads both at one block. | [`TvlCap::allows_deposit`](mod.rs#L33) checks the inclusive limit for the strategy layer. |
 
 ## Accepted structure
