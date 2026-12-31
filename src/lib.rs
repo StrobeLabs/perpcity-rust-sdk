@@ -129,6 +129,6 @@ pub use math::range::{MakerBand, TickRange};
 
 #[doc(inline)]
 pub use math::liquidity::{
-    MakerLimits, amounts_for_liquidity, estimate_liquidity, liquidity_change_delta, maker_limits,
-    margin_for_liquidity,
+    MakerLimits, amounts_for_liquidity, estimate_liquidity, funding_inventory_x96,
+    liquidity_change_delta, maker_limits, margin_for_liquidity,
 };

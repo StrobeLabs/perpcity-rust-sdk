@@ -4,7 +4,7 @@
 //! tick range from a flat USD amount, and what token amounts a band's
 //! liquidity holds at a price ([`amounts_for_liquidity`]).
 
-use alloy::primitives::U256;
+use alloy::primitives::{I256, U256};
 
 use crate::constants::Q96;
 use crate::errors::ValidationError;
@@ -295,12 +295,77 @@ pub fn band_amounts(
     amounts_for_liquidity(sqrt_price, sqrt_lower, sqrt_upper, band.liquidity)
 }
 
+/// A maker band's contribution to `fundingState().inventoryX96` at the pool price.
+/// `PerpFundingLogic.inventoryPerLiquidityX96` and `changeLiquidity` at
+/// `v1.0.0` floor the two reciprocals separately before scaling by liquidity.
+/// This retains the fractional perp inventory that [`band_amounts`] drops.
+///
+/// # Errors
+///
+/// [`ValidationError::InvalidPrice`] if the pool's square root price is zero.
+pub fn funding_inventory_x96(
+    sqrt_price: SqrtPrice,
+    band: &MakerBand,
+) -> Result<I256, ValidationError> {
+    if sqrt_price.is_zero() {
+        return Err(ValidationError::InvalidPrice {
+            reason: "zero sqrt price".into(),
+        });
+    }
+    let (lower, upper) = band.range.sqrt_bounds();
+    if sqrt_price >= upper {
+        return Ok(I256::ZERO);
+    }
+    let q192 = Q96 * Q96;
+    let per_unit = q192 / sqrt_price.max(lower).x96() - q192 / upper.x96();
+    // The minimum valid tick bounds the reciprocal below 2^107.
+    // Multiplying by uint128 liquidity fits a positive int256.
+    Ok(I256::from_raw(
+        per_unit * U256::from(band.liquidity.units()),
+    ))
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::math::tick::get_tick_at_sqrt_ratio;
+
+    #[test]
+    fn funding_inventory_matches_open_maker_across_the_range() {
+        // Perp.fundingState() after one openMaker, perpcity-contracts e68256b.
+        // Each case used a fresh market and index Q96 * 99_999_999 / 100_000_000.
+        let price = SqrtPrice::from_x96(U256::from(79_228_162_118_123_524_031_870_225_987u128));
+        for (lo, hi, expected) in [
+            (-60, -30, 0i128),
+            (30, 60, 1_188_063_838_983_261_735_016_101_334_200_000_000),
+            (-30, 0, 3_969_330_971_734_625_626_260_240_000_000),
+        ] {
+            let band = MakerBand::new(TickRange::new(lo, hi).unwrap(), LUnits::new(10_020_000_000));
+            assert_eq!(
+                funding_inventory_x96(price, &band).unwrap(),
+                I256::try_from(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn funding_inventory_clamps_at_each_tick_and_rejects_a_missing_price() {
+        let band = MakerBand::new(TickRange::new(-30, 0).unwrap(), LUnits::new(37));
+        let (lo, hi) = band.range.sqrt_bounds();
+        let inventory = |price| funding_inventory_x96(price, &band).unwrap();
+        assert!(inventory(lo).is_positive());
+        assert_eq!(
+            inventory(lo),
+            inventory(SqrtPrice::from_x96(lo.x96() - U256::ONE))
+        );
+        assert_eq!(inventory(hi), I256::ZERO);
+        assert!(matches!(
+            funding_inventory_x96(SqrtPrice::from_x96(U256::ZERO), &band),
+            Err(ValidationError::InvalidPrice { .. })
+        ));
+    }
 
     #[test]
     fn maker_limits_round_both_legs_at_the_w12_maker_price() {

@@ -96,6 +96,9 @@ escrowed. Breaking, so the version is 0.15.0.
 - Fewer round trips. The pool id for the guard registration check is derived locally from `poolKey()`. `get_config` batches `modules`, `poolState` and `emaWindow` in one multicall and reads the fees and the bounds concurrently, where it made four sequential calls (one a `poolKey()` it already had) and then the two; `tape_addresses` batches `modules` and `withdrawalController` at a head hash and reads rotation history in parallel. Its shared inventory is reused at the same hash and extended over new blocks when the previous hash remains canonical; `get_snapshot`'s batch drops the `poolKey()` row, and it reads the mark, the fees and the taker margin ratios concurrently, all at the snapshot block. Its bounds came from a 60 s cache, which could hold ratios from another block. A reverted Multicall3 aggregate gives `ContractError::MulticallFailed`. Individual module calls in a JSON-RPC batch preserve their execution errors.
 - `get_positions_by_owner` batches ownership queries and pins them to the same head block as `nextPosId`. It keeps ascending ID order and returns `MulticallFailed` for a reverted owner row. Failed batches keep their transport source in `StorageReadFailed` when available. `BlockUnavailable` and `StateUnavailable` identify failures at the pinned block.
 
+- `StateAt::funding_state` reads all three funding balances at one block.
+  `funding_inventory_x96` computes a maker band's exact contribution at the pool price.
+
 ## [0.14.0] - 2026-11-21
 
 The v1 release: the client reads a market's era from its pool hook and

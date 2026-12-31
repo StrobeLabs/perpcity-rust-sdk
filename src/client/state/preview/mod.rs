@@ -141,19 +141,25 @@ impl StateAt {
         Ok(PerSide::new(long, short))
     }
 
+    /// Raw perp balances, fractional maker inventory and total maker liquidity
+    /// used for funding at this block. [`crate::funding_inventory_x96`] gives
+    /// each band's contribution to `inventoryX96`.
+    pub async fn funding_state(&self) -> Result<v1::FundingState> {
+        self.served().await?;
+        v1::Perp::new(self.market.perp, self.market.chain.provider())
+            .fundingState()
+            .block(self.id())
+            .call()
+            .await
+            .map_err(|e| self.read_error(e))
+    }
+
     /// Total outstanding maker liquidity at this block,
     /// `fundingState().makerLiquidity`. A removal of exactly this much is
     /// the last one, the `last` argument of
     /// [`MarketCapacity::fits_maker_removal`](crate::MarketCapacity::fits_maker_removal).
     pub async fn maker_liquidity(&self) -> Result<U256> {
-        self.served().await?;
-        let state = v1::Perp::new(self.market.perp, self.market.chain.provider())
-            .fundingState()
-            .block(self.id())
-            .call()
-            .await
-            .map_err(|e| self.read_error(e))?;
-        Ok(state.makerLiquidity)
+        Ok(self.funding_state().await?.makerLiquidity)
     }
 
     /// Read the two collateral totals at this block.

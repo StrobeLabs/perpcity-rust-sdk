@@ -2148,12 +2148,19 @@ mod tests {
         );
         assert_eq!(rpc.slots(), [U256::from(21u8), U256::from(22u8)]);
         assert_eq!(rpc.storage_blocks(), [BlockId::hash(hash); 2]);
-        rpc.call::<Perp::fundingStateCall>(&v1::FundingState {
-            baseX96: I256::ZERO,
-            inventoryX96: I256::ZERO,
+        let funding = v1::FundingState {
+            baseX96: -I256::ONE,
+            inventoryX96: I256::ONE,
             makerLiquidity: U256::from(42u8),
-        });
+        };
+        rpc.call::<Perp::fundingStateCall>(&funding);
+        let actual = state.funding_state().await.unwrap();
+        assert_eq!(actual.baseX96, funding.baseX96);
+        assert_eq!(actual.inventoryX96, funding.inventoryX96);
+        assert_eq!(actual.makerLiquidity, funding.makerLiquidity);
+        rpc.call::<Perp::fundingStateCall>(&funding);
         assert_eq!(state.maker_liquidity().await.unwrap(), U256::from(42u8));
+        assert!(rpc.call_blocks().ends_with(&[BlockId::hash(hash); 2]));
         assert!(rpc.is_drained());
     }
 
